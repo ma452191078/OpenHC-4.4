@@ -140,10 +140,11 @@ class HiSightReceiverTest {
         val phone = Phone()
         val config = HiSightConfig(640, 480, 640, 480, 30, 160, touchInput = true)
         val s = session(config)
-        assertFailsWith<MalformedMessageException> {
-            negotiate(s, phone, "RTP/AVP/TCP;unicast;server_port=5000",
-                uibc = "input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move;")
-        }
+        // 手机没给回控端口：输入整体降级（旧版按协议错误拆连接），投屏照常协商。
+        val setup = negotiate(s, phone, "RTP/AVP/TCP;unicast;server_port=5000",
+            uibc = "input_category_list=GENERIC;generic_cap_list=left_point_down, left_point_up, left_move;")
+        assertEquals(false, setup.filterIsInstance<HiSightOutput.StreamNegotiated>().single().touchInput)
+        assertTrue(setup.any { it is HiSightOutput.Note }, "降级要有说明")
         assertFailsWith<IllegalStateException> { session().sendInput(HiSightInput.Text("A")) }
     }
 

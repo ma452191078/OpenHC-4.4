@@ -370,7 +370,9 @@ class HiSightReceiver(
     }
 
     private fun handleSetParameter(message: RtspMessage, out: MutableList<HiSightOutput>, wallClockMillis: Long) {
-        val fields = ParameterText.parameters(message.body)
+        val unknown = ArrayList<String>(0)
+        val fields = ParameterText.parameters(message.body, unknown)
+        if (unknown.isNotEmpty()) out += HiSightOutput.Note("手机的设置消息里有不认识的参数，跳过：${visible(unknown.joinToString("；"))}")
         val trigger = fields[ParameterText.TRIGGER]
         if (trigger == "TEARDOWN") {
             if (!message.isTextParameters || fields.size != 1) {
@@ -383,14 +385,32 @@ class HiSightReceiver(
         }
         requireNegotiationReady(message, out)
         if (trigger == null) {
-            if (setup != null || SETUP in pending.values) throw MalformedMessageException("SETUP 之后不支持重新协商能力")
-            capabilities.select(fields).forEach { out += HiSightOutput.Note(it) }
+            if (setup != null || SETUP in pending.values) {
+                out += HiSightOutput.Note(
+                    "投屏开始后手机又发来能力选择，不重新协商、照常回 200：${visible(String(message.body, Charsets.UTF_8), SELECTION_NOTE_MAX_CHARS)}",
+                )
+                out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
+                return
+            }
+            if (fields.isEmpty()) {
+                out += HiSightOutput.Note("手机的设置消息里没有认得出的能力参数，照常回 200")
+                out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
+                return
+            }
+            // 能力选择的原文写进诊断日志：各家手机选法不一样，出错时要靠它对症（只有能力描述，长串照样隐去）。
+            out += HiSightOutput.Note("手机的能力选择：${visible(String(message.body, Charsets.UTF_8), SELECTION_NOTE_MAX_CHARS)}")
+            for (note in capabilities.select(fields)) out += HiSightOutput.Note(note)
             out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
             return
         }
-        if (trigger != "SETUP" || fields.size != 1) throw MalformedMessageException("只支持单独的 SETUP 触发")
+        if (trigger != "SETUP") {
+            val detail = if (unknown.isEmpty()) "" else "（${visible(unknown.joinToString("；"))}）"
+            out += HiSightOutput.Note("手机发来触发命令 ${visible(trigger)}$detail，照常回 200，车机这边不处理")
+            out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
+            return
+        }
         if (setup != null || SETUP in pending.values) throw MalformedMessageException("重复的 SETUP 触发")
-        if (capabilities.selection == null) throw MalformedMessageException("SETUP 前缺少视频参数选择")
+        if (capabilities.selection == null) out += HiSightOutput.Note(capabilities.selectDeclared())
         out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
         val cseq = nextCseq()
         out += sendControl(RtspTemplates.setup(cseq))
@@ -399,7 +419,9 @@ class HiSightReceiver(
 
     private fun handleSetupResponse(message: RtspMessage, out: MutableList<HiSightOutput>) {
         val ports = parseTransport(message.header("transport") ?: "")
-        val media = capabilities.mediaSetup(ports.serverPort, ports.remoteControlPort)
+        val setupNotes = ArrayList<String>(0)
+        val media = capabilities.mediaSetup(ports.serverPort, ports.remoteControlPort, setupNotes)
+        for (note in setupNotes) out += HiSightOutput.Note(note)
         setup = media
         if (media.inputEvents.isNotEmpty() || media.inputVendors.isNotEmpty()) {
             synchronized(inputLock) {
@@ -493,9 +515,9 @@ class HiSightReceiver(
      * 消息原文的可读形式（进日志和报错说明）：换行写成 \r \n，太长截断；20 个以上连续字母数字的长串
      * （可能是密钥、随机数之类）只写长度。标准格式里只有算法名和版本号，没有长串。
      */
-    private fun visible(text: String): String {
+    private fun visible(text: String, maxChars: Int = NOTE_MAX_CHARS): String {
         val shown = text.replace(LONG_TOKEN) { "<隐去 ${it.value.length} 字符>" }.replace("\r", "\\r").replace("\n", "\\n")
-        return if (shown.length <= NOTE_MAX_CHARS) shown else shown.take(NOTE_MAX_CHARS) + "…（共 ${text.length} 字符）"
+        return if (shown.length <= maxChars) shown else shown.take(maxChars) + "…（共 ${text.length} 字符）"
     }
 
     private fun countCrlf(text: String): Int {
@@ -515,6 +537,9 @@ class HiSightReceiver(
     private companion object {
         const val AES128CTR = "aes128ctr"
         const val NOTE_MAX_CHARS = 200
+
+        /** 能力选择原文写诊断日志时的长度上限（比一般说明长，专用于能力选择）。 */
+        const val SELECTION_NOTE_MAX_CHARS = 600
 
         /** [visible] 里只写长度的长串。 */
         private val LONG_TOKEN = Regex("[0-9A-Za-z+/]{20,}")
