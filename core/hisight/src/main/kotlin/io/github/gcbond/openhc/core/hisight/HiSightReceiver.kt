@@ -26,7 +26,8 @@ import java.util.TimeZone
  *    ANNOUNCE 的 200 后直接加密的版本（按密文自动识别）。OPTIONS、能力查询（GET_PARAMETER）、能力选择和
  *    SETUP 触发（SET_PARAMETER）都在这里应答。这些请求的先后顺序不固定（各手机版本发法不同），
  *    OPTIONS 可以没有、可以晚到、可以在加密之前，能力请求也不要求先完成 OPTIONS 与加密协商，
- *    都按收到即处理并写一条诊断说明；只有内容不合法（正文类型、能力取值、CSeq 对不上）才按协议错误结束。
+ *    都按收到即处理并写一条诊断说明；只有内容不合法（正文类型、能力取值对不上声明、CSeq 对不上）才按协议错误结束；
+ *    手机选了没声明的可选服务（音频、扩展媒体、VTP、输入功能）只是忽略并记说明，不结束。
  * 3. SETUP 应答到达时返回 [HiSightOutput.StreamNegotiated] 和 [HiSightOutput.Connect]：连视频端口，
  *    手机给了回控端口的话也要连。各自连上后调用 [onVideoConnected]、[onRemoteControlConnected]，
  *    需要的连接都就绪后会话才发 PLAY。
@@ -383,7 +384,7 @@ class HiSightReceiver(
         requireNegotiationReady(message, out)
         if (trigger == null) {
             if (setup != null || SETUP in pending.values) throw MalformedMessageException("SETUP 之后不支持重新协商能力")
-            capabilities.select(fields)
+            capabilities.select(fields).forEach { out += HiSightOutput.Note(it) }
             out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
             return
         }

@@ -78,16 +78,22 @@ internal class Capabilities(private val config: HiSightConfig) {
         return items.joinToString(";")
     }
 
-    /** 校验一次能力选择（不含触发命令）。没有 `his_video_formats` 时只更新输入选择。 */
-    fun select(fields: Map<String, String>) {
+    /**
+     * 校验一次能力选择（不含触发命令）。没有 `his_video_formats` 时只更新输入选择。
+     * 返回宽容接受的说明（手机选了车机没声明的可选服务时忽略该选择、不按协议错误结束，
+     * 真车机即如此；这些服务本来就不启用，忽略不影响已声明的部分）。
+     */
+    fun select(fields: Map<String, String>): List<String> {
         if (fields.isEmpty() ||
             fields.keys.any { it !in ParameterText.CAPABILITY_FIELDS && it !in ParameterText.METADATA_FIELDS }
         ) {
             throw MalformedMessageException("能力选择为空或含未实现字段")
         }
         fields["his_version"]?.let { if (!isAcceptedVersion(it)) throw MalformedMessageException("手机版本不是 1.0 或 1.1") }
-        fields["his_audio_codecs"]?.let {
-            if (it.lowercase() != "none") throw MalformedMessageException("手机选择了未声明的音频能力")
+        val notes = mutableListOf<String>()
+        fields["his_audio_codecs"]?.takeIf { it.lowercase() != "none" }?.let {
+            // HiSight 不声明音频（音频走独立通道），手机仍选了：忽略即可，不能拆连接（实测有手机会选）。
+            notes.add("车机没有声明 HiSight 音频（音频走独立通道），忽略手机的音频选择：$it")
         }
 
         var events = inputEvents
@@ -106,15 +112,14 @@ internal class Capabilities(private val config: HiSightConfig) {
                 vendors = chosen.second
             }
         } else if (uibc != null && uibc.lowercase() != "none") {
-            throw MalformedMessageException("手机选择了未声明的输入能力")
+            notes.add("车机没有声明输入能力，忽略手机的输入选择")
         }
-        fields["his_media_capability"]?.let {
-            val v = it.lowercase()
-            if (v != "" && v != "none") throw MalformedMessageException("手机选择了未声明的扩展媒体能力")
+        fields["his_media_capability"]?.takeIf { it.lowercase() !in listOf("", "none") }?.let {
+            notes.add("车机没有声明扩展媒体能力，忽略手机的选择：$it")
         }
-        if ("his_vtp" in fields) throw MalformedMessageException("没有声明 VTP，手机却选择了它")
-        fields["his_feature"]?.let {
-            if (it != "input_feature_set=;") throw MalformedMessageException("手机选择了未实现的输入功能")
+        if ("his_vtp" in fields) notes.add("车机没有声明 VTP，忽略手机的 VTP 选择")
+        fields["his_feature"]?.takeIf { it != "input_feature_set=;" }?.let {
+            notes.add("忽略手机选择的未实现输入功能：$it")
         }
 
         var source = sourceDeviceType
@@ -140,7 +145,7 @@ internal class Capabilities(private val config: HiSightConfig) {
             inputEvents = events
             inputVendors = vendors
             sourceDeviceType = source
-            return
+            return notes
         }
         val video = ParameterText.integerFields(formats, VIDEO_FIELDS, ECHO_ONLY_VIDEO_FIELDS)
         val width = video["width"]
@@ -156,6 +161,7 @@ internal class Capabilities(private val config: HiSightConfig) {
         inputEvents = events
         inputVendors = vendors
         sourceDeviceType = source
+        return notes
     }
 
     /**
