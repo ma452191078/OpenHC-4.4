@@ -8,7 +8,7 @@
 
 | 项目 | 现状 |
 | --- | --- |
-| 版本 | `0.0.2`（versionCode 2），APK 命名 `openhc-android4.4-<版本>.apk` |
+| 版本 | `0.0.7`（versionCode 7），APK 命名 `openhc-android4.4-<版本>.apk` |
 | 远端 | `https://github.com/ma452191078/OpenHC-4.4.git`，main 最新 `c957dbb` |
 | 工作区 | **33 个文件已修改 + 约 12 个新文件未提交**（应用内更新、仪表盘多媒体、二维码优先连接、BLE 移除） |
 | dist | release 20:41 / debug 20:40，均为最新源码构建 |
