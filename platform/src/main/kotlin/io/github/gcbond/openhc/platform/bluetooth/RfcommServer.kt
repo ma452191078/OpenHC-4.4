@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
 import android.os.SystemClock
+import android.util.Log
 import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
@@ -85,15 +86,7 @@ class RfcommServer(
     // 权限由调用方在开始前确认；没有时系统抛 SecurityException，下面按开监听失败上报。
     @SuppressLint("MissingPermission")
     private fun run() {
-        val opened = try {
-            adapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, uuid)
-        } catch (e: IOException) {
-            return failListen("开监听失败：${describe(e)}")
-        } catch (e: SecurityException) {
-            return failListen("没有蓝牙权限（安卓 12 起要「附近的设备」权限）：${describe(e)}")
-        } catch (e: RuntimeException) {
-            return failListen("开监听失败：${describe(e)}")
-        }
+        val opened = openServer() ?: return
         val keep = synchronized(lock) {
             if (!listenerClosed) server = opened
             !listenerClosed
@@ -121,6 +114,33 @@ class RfcommServer(
         daemon("$threadName-write") { writeLoop(client) }
         if (!isConnectionClosed()) events.onAccepted(address)
         readLoop(client)
+    }
+
+    /**
+     * 开监听。上一次连接刚收尾时蓝牙栈可能还没放开同一个服务记录，系统偶尔报 IOException（Error: -1）；
+     * 隔一会儿重开通常就好，所以先重试几次，真不行再上报。
+     */
+    private fun openServer(): BluetoothServerSocket? {
+        var last: Throwable? = null
+        for (attempt in 0 until OPEN_ATTEMPTS) {
+            if (isListenerClosed()) return null
+            try {
+                return adapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, uuid)
+            } catch (e: SecurityException) {
+                failListen("没有蓝牙权限（安卓 12 起要「附近的设备」权限）：${describe(e)}")
+                return null
+            } catch (e: IOException) {
+                last = e
+            } catch (e: RuntimeException) {
+                last = e
+            }
+            if (attempt < OPEN_ATTEMPTS - 1) {
+                Log.w(TAG, "开监听失败（第 ${attempt + 1} 次）：${describe(last!!)}，稍后重试")
+                sleepQuietly(OPEN_RETRY_MS)
+            }
+        }
+        failListen("开监听失败：${describe(last!!)}")
+        return null
     }
 
     private fun readLoop(client: BluetoothSocket) {
@@ -176,8 +196,16 @@ class RfcommServer(
     private fun isConnectionClosed() = synchronized(lock) { connectionClosed }
 
     private companion object {
+        const val TAG = "OpenHC-Rfcomm"
+
         /** 关闭标记。 */
         val CLOSE = Any()
+
+        /** 开监听失败时最多试几次（上一次连接刚收尾，蓝牙栈还没放开服务记录）。 */
+        const val OPEN_ATTEMPTS = 3
+
+        /** 两次开监听之间隔多久。 */
+        const val OPEN_RETRY_MS = 400L
 
         /** 关连接时等排着的写发完的上限。 */
         const val FLUSH_LIMIT_MS = 1_500L

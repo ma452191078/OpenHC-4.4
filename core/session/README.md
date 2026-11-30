@@ -53,7 +53,6 @@ runner.close()                            // 本机结束：按协议收尾（TE
 手机拆除数据会话时 dmsdp 要求关掉音频资源；会话结束时音频的连接和监听排在投屏之后、设备会话之前关闭。
 无线的 WiFi 阶段同样可以声明：`WirelessReceiverConfig(audio = AudioSettings())`，音频出口作为 `WirelessReceiverSession` 的第三个参数，
 规则与有线完全相同（默认不声明）。
-
 ## 车机麦克风（实验）
 
 流程还没有在真机上验证过，dmsdp 层的诊断会把手机发来的头部原样记下来，见 [core/dmsdp/README.md「麦克风」](../dmsdp/README.md#麦克风实验)。
@@ -63,7 +62,8 @@ runner.close()                            // 本机结束：按协议收尾（TE
 手机连上这个端口后，`sendMicAudio` 送来的声音由 dmsdp 打包、写到这条连接上；连接还没建立时送的直接丢掉。
 麦克风的监听、连接出错或被手机关掉**只影响麦克风**：关掉这一条、出诊断，会话照常继续。
 手机拆除时 dmsdp 要求关掉麦克风资源；会话结束时麦克风的连接和监听排在扬声器之后、设备会话之前关闭。
-无线的 WiFi 阶段目前同样不声明麦克风。
+无线的 WiFi 阶段同样可以声明麦克风：`WirelessReceiverConfig(mic = MicSettings())`，麦克风出口作为
+`WirelessReceiverSession` 的第四个参数，规则与有线完全相同（默认不声明）。
 
 ## 无线连接
 

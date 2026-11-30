@@ -20,6 +20,8 @@ import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.BrandIcon
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.audio.AudioOutput
+import io.github.gcbond.openhc.audio.MicInput
+import io.github.gcbond.openhc.audio.MicPermission
 import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
 import io.github.gcbond.openhc.connection.BluetoothSource
 import io.github.gcbond.openhc.connection.DeviceInfo
@@ -716,7 +718,9 @@ class WirelessController(
         io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
-        val audio = AudioPreferences(app).toSettings()
+        val audioPreferences = AudioPreferences(app)
+        val audio = audioPreferences.toSettings()
+        val mic = audioPreferences.micSettings(MicPermission.granted(app))
         val config = try {
             WirelessReceiverConfig(
                 identity = identity,
@@ -746,6 +750,7 @@ class WirelessController(
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
                 timeouts = WirelessNetworkPlan.timeouts(),
                 audio = audio,
+                mic = mic,
                 // 「设置 → 车辆品牌」选中的车标作为品牌图标回传（dataType 502）；「默认」时为 null。
                 brandIcon = BrandIcon.load(app),
             )
@@ -773,6 +778,11 @@ class WirelessController(
                 "已配对手机 ${trustStore.peerCount} 台，声音 ${audio ?: "关"}，手机加入的网络 ${if (directGroup) "WiFi 直连组（试验）" else "本地热点"}",
         )
         Log.i(TAG, "第 ${current.id} 次无线连接的清晰度：${clarity.key}，声明码率 ${VideoClarity.describe(config.display.bitrate)}")
+        Log.i(
+            TAG,
+            "第 ${current.id} 次无线连接的车机麦克风：" +
+                (mic?.toString() ?: if (MicPermission.granted(app)) "关（设置里关了，不声明麦克风）" else "不声明（没有录音权限）"),
+        )
         setAutoHold(null)
         apply(WirelessSignal.AttemptStarted(current.id, addressMismatch, autoReconnect = kind != Kind.MANUAL, direct = directGroup))
         current.runner.start()
@@ -1154,7 +1164,8 @@ class WirelessController(
             tellPhone = { change -> runner.submit { bridge.sendAudioFocus(change) } },
             onChannelSuspect = { consecutive -> onAudioChannelSuspect(this, consecutive) },
         )
-        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio)
+        val mic: MicInput = MicInput(app, AUDIO_ID_BASE + id)
+        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events ->
@@ -1219,6 +1230,12 @@ class WirelessController(
             results.runner = runner
             results.bridge = bridge
             bridge.attach(runner)
+            mic.attach { bytes, done ->
+                runner.submit { now ->
+                    done()
+                    bridge.sendMicAudio(bytes, 0, bytes.size, now)
+                }
+            }
         }
     }
 
@@ -1382,8 +1399,9 @@ class WirelessController(
         MediaKeys.gone(current.keys)
         // 1. 协议层：会话按顺序收尾（TEARDOWN、关蓝牙、拆 WiFi 网络）；已经结束时立即返回，否则最多阻塞几秒。
         current.runner.close()
-        // 2. 声音、解码器：执行器已经停了，不会再有回调。
+        // 2. 声音、麦克风、解码器：执行器已经停了，不会再有回调。
         current.audio.close()
+        current.mic.close()
         current.sink.target = null
         current.videoDecoder?.close()
         current.videoDecoder = null
