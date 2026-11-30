@@ -102,7 +102,7 @@ class RealLayersFlowTest {
 
         override fun nearby(): NearbyLayer = fake.nearby()
         override fun auth(): AuthLayer = fake.auth()
-        override fun dmsdp(sessionKey: ByteArray, phoneIp: String) = real.dmsdp(sessionKey, phoneIp)
+        override fun dmsdp(sessionKey: ByteArray, phoneIp: String, phoneVersion: String?) = real.dmsdp(sessionKey, phoneIp, phoneVersion)
         override fun hisight(sessionKey: ByteArray, sink: AccessUnitSink) = real.hisight(sessionKey, sink)
     }
 
@@ -289,10 +289,10 @@ class RealLayersFlowTest {
         assertEquals(pin, reply.getValue("pin_code").jsonPrimitive.content)
         val info = Json.parseToJsonElement(reply.getValue("data").jsonPrimitive.content).jsonObject
         assertEquals(
-            mapOf("CONNECT_ABILITY_KEY" to "2", "CAR_MODE_ID" to "ABCDEF01", "CAR_BRAND" to "OpenHC 测试"),
+            mapOf("CONNECT_ABILITY_KEY" to "2", "CAR_MODE_ID" to "ABCDEF01", "CAR_BRAND" to "OpenHC 测试", "DAY_NIGHT_MODE" to "day"),
             info.mapValues { it.value.jsonPrimitive.content },
         )
-        assertEquals(listOf("CONNECT_ABILITY_KEY", "CAR_MODE_ID", "CAR_BRAND"), info.keys.toList())
+        assertEquals(listOf("CONNECT_ABILITY_KEY", "CAR_MODE_ID", "CAR_BRAND", "DAY_NIGHT_MODE"), info.keys.toList())
     }
 
     @Test

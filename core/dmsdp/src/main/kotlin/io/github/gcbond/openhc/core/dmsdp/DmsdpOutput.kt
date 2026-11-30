@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.core.dmsdp
 
 import io.github.gcbond.openhc.core.common.toHex
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioTransport
 import kotlinx.serialization.json.JsonObject
 
 /** DMSDP 层涉及的 TCP 连接。UDP 保活单独走 [DmsdpSession.onDatagram]。 */
@@ -76,12 +77,13 @@ sealed class DmsdpAction : DmsdpOutput {
     }
 
     /**
-     * 为手机触发的音频数据会话在本机地址上开一个 TCP 监听（数据端口 P，SETUP 里写成 `client_port=P--1`）。
+     * 为手机触发的音频数据会话在本机地址上开数据端口（SETUP 里写成 `client_port=P--1`）：
+     * [transport] 为 TCP 时开 TCP 监听，为 UDP 时绑 UDP 端口收数据报（手机往这里发，不连）。
      * 开好后调 [DmsdpSession.audioListenersReady]，开不了调 [DmsdpSession.audioListenersFailed]。
-     * 手机连上来的连接是 [DmsdpChannel.AUDIO]。之前的音频监听和连接已经先要求关掉了。
+     * TCP 的监听接受的连接是 [DmsdpChannel.AUDIO]。之前的音频监听和连接已经先要求关掉了。
      */
-    object OpenAudioListeners : DmsdpAction() {
-        override fun toString() = "OpenAudioListeners"
+    class OpenAudioListeners(val transport: AudioTransport) : DmsdpAction() {
+        override fun toString() = "OpenAudioListeners(${transport.label})"
     }
 
     /** 关掉当前音频数据会话的全部监听和连接（数据会话已拆除或被替换）。 */

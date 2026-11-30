@@ -42,6 +42,8 @@ class DmsdpConfig(
     val additionalServices: List<Service> = emptyList(),
     /** 文件分享；null（默认）表示不处理，管理消息原样以 [DmsdpEvent.UnhandledDeviceData] 交出。 */
     val fileShare: FileShare? = null,
+    /** 认证时手机报的 HiCar 版本（没有为 null）：扬声器按主版本选传输方式，< 15 直接用 UDP。 */
+    val phoneVersion: String? = null,
     /** OPTIONS 里是否声明支持 UDP 保活（`UdpKA: 1`）。最终用哪种由手机选。 */
     val advertiseUdpKeepAlive: Boolean = true,
     /**
@@ -168,15 +170,20 @@ class DmsdpConfig(
         val codec: AudioCodec = AudioCodec.AAC,
         val multiBus: Boolean = true,
         aacPhones: Set<String> = emptySet(),
+        udpPhones: Set<String> = emptySet(),
     ) {
         /** 要退回 AAC 的手机编号。 */
         val aacPhones: Set<String> = aacPhones.toSet()
+
+        /** 记着要用 UDP 的手机（编号，或 `编号@HiCar版本`，见 [io.github.gcbond.openhc.core.dmsdp.audio.PhoneRef]）。 */
+        val udpPhones: Set<String> = udpPhones.toSet()
 
         /** 按 [codec] 声明时属性 2102 的值。 */
         val audioProfile: String get() = DmsdpConfig.audioProfile(codec, multiBus)
 
         override fun toString() = "Speaker(${transport.label}, ${codec.label}, 多声道分流${if (multiBus) "开" else "关"}" +
-            (if (aacPhones.isEmpty()) "" else "，${aacPhones.size} 台手机退回 AAC") + ")"
+            (if (aacPhones.isEmpty()) "" else "，${aacPhones.size} 台手机退回 AAC") +
+            (if (udpPhones.isEmpty()) "" else "，${udpPhones.size} 台手机用 UDP") + ")"
     }
 
     /**

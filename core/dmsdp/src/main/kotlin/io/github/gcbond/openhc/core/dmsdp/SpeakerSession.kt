@@ -69,11 +69,20 @@ internal class SpeakerSession(
     /** 连续多少个数据会话发了 SETUP 而手机没应答（应答一次、或没发 SETUP 就清零）；见 [AudioEvent.SetupUnanswered]。 */
     private var unansweredSetups = 0
 
+    /** 这次连接里手机不认 TCP（或记着要用 UDP），之后的数据会话都用 UDP。 */
+    private var udpFallback = false
+
+    /** 这次连接里「应答了 TCP 的 SETUP、却一直不连数据端口」的数据会话数（见 [end]）。 */
+    private var answeredNoConnect = 0
+
     private inner class Stream(val info: AudioStreamInfo) {
         /** 数据端口；0 表示还没开好（SETUP 还没发）。 */
         var port = 0
         var setupAtMillis = -1L
         var answer: String? = null
+
+        /** 手机用 200 应答 SETUP 的时刻；没有应答或没接受时为 -1。 */
+        var acceptedAtMillis = -1L
         var data: Link? = null
     }
 
@@ -145,9 +154,11 @@ internal class SpeakerSession(
         if (message.isResponse) onSetupAnswer(message, nowMillis) else onRequest(message, nowMillis)
     }
 
-    /** 手机的设备信息（命令 101）：记下是哪台手机，定扬声器能力时用。 */
-    fun onPeerDevice(deviceId: String, name: String?) {
-        if (peer == null) peer = PhoneRef(PhoneRef.keyOf(deviceId), name?.take(MAX_NAME_CHARS))
+    /** 手机的设备信息（命令 101）：记下是哪台手机和它的 HiCar 版本，定扬声器能力和传输方式时用。 */
+    fun onPeerDevice(deviceId: String, name: String?, version: String? = null) {
+        if (peer == null) {
+            peer = PhoneRef(PhoneRef.keyOf(deviceId), name?.take(MAX_NAME_CHARS), version?.take(MAX_VERSION_CHARS))
+        }
     }
 
     /** 服务声明（102）里扬声器属性 2102 的值；第一次调用时定下这次连接的声明。 */
@@ -204,7 +215,7 @@ internal class SpeakerSession(
     fun listenersFailed(reason: String, out: DmsdpSession.Outputs) = using(out) {
         val stream = current ?: return@using
         emit(AudioEvent.ListenFailed(stream.info, reason))
-        end(stream, AudioEndReason.LISTEN_FAILED)
+        end(stream, AudioEndReason.LISTEN_FAILED, null)
     }
 
     fun onConnected(nowMillis: Long, out: DmsdpSession.Outputs) = using(out) {
@@ -238,7 +249,7 @@ internal class SpeakerSession(
 
     /** 整个设备会话结束：当前的数据会话随之结束（资源由调用方统一关闭），PCM 有没有出声在这时下最后的结论。 */
     fun close(nowMillis: Long, out: DmsdpSession.Outputs) = using(out) {
-        current?.let { end(it, AudioEndReason.SESSION_CLOSED) }
+        current?.let { end(it, AudioEndReason.SESSION_CLOSED, nowMillis) }
         setups.clear()
         check?.onClose(nowMillis)?.let { verdict(it) }
     }
@@ -253,7 +264,9 @@ internal class SpeakerSession(
         val trigger = triggerMethod(message)
         when {
             trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onOptions(message, nowMillis)
-            trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) -> onTeardown(message)
+            // CLOSE：老鸿蒙拆掉数据会话之后紧跟着发，和 TEARDOWN 一样回 200、关掉对得上的会话。
+            trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) || trigger.equals(TRIGGER_CLOSE, ignoreCase = true) ->
+                onTeardown(message, nowMillis)
             trigger != null -> unhandled(message, "手机触发了没实现的数据会话操作「${trigger.take(32)}」，没有应答")
             message.header(AUDIO_PARAMETER) != null -> onAudioParameter(message)
             else -> unhandled(message, "扬声器服务的 SET_PARAMETER 没有触发字段，没有应答")
@@ -277,20 +290,20 @@ internal class SpeakerSession(
             if (active.port != 0) sendSetup(active, nowMillis)
             return
         }
-        if (active != null) end(active, AudioEndReason.REPLACED)
-        val stream = Stream(streamInfo(sessionId, message.header(PARA_AUDIO) ?: "", speaker.transport, codec))
+        if (active != null) end(active, AudioEndReason.REPLACED, nowMillis)
+        val stream = Stream(streamInfo(sessionId, message.header(PARA_AUDIO) ?: "", transport(), codec))
         current = stream
         emit(AudioEvent.Requested(stream.info))
-        out?.add(DmsdpAction.OpenAudioListeners)
+        out?.add(DmsdpAction.OpenAudioListeners(stream.info.transport))
     }
 
-    private fun onTeardown(message: DmsdpMessage) {
+    private fun onTeardown(message: DmsdpMessage, nowMillis: Long) {
         val cseq = validCSeq(message) ?: return
         val sessionId = validSessionId(message) ?: return
         reply(sessionId, cseq)
         val active = current
         if (active != null && active.info.dataSessionId == sessionId) {
-            end(active, AudioEndReason.PEER_TEARDOWN)
+            end(active, AudioEndReason.PEER_TEARDOWN, nowMillis)
         } else {
             note(null, "手机拆除的数据会话 $sessionId 不是当前的，已回 200")
         }
@@ -310,6 +323,7 @@ internal class SpeakerSession(
         val stream = setups.remove(cseq) ?: return
         val after = if (stream.setupAtMillis >= 0) nowMillis - stream.setupAtMillis else -1
         stream.answer = message.startLine
+        if (message.statusCode == STATUS_CODE_OK) stream.acceptedAtMillis = nowMillis
         emit(AudioEvent.SetupAnswered(stream.info, message.startLine, message.statusCode, message.headers, after))
         when {
             stream !== current -> note(stream.info, "这个应答属于已经结束的数据会话，忽略")
@@ -350,7 +364,53 @@ internal class SpeakerSession(
         emit(AudioEvent.SetupSent(stream.info, stream.port, cseq, stream.info.codec, message))
     }
 
-    private fun end(stream: Stream, reason: AudioEndReason) {
+    /**
+     * 这次数据会话用的传输方式：调试强制 UDP 时一律 UDP；否则手机在 UDP 名单里、或这次连接里已经因为它不认 TCP 改过，
+     * 用 UDP；HiCar 主版本早于 [TCP_MIN_HICAR_MAJOR] 的手机直接用 UDP；其余用 TCP。
+     */
+    private fun transport(): AudioTransport {
+        if (speaker.transport != AudioTransport.TCP) return speaker.transport
+        if (udpFallback) return AudioTransport.UDP
+        val phone = peer
+        if (phone != null && phone.listedIn(speaker.udpPhones)) {
+            udpFallback = true
+            note(null, "${phone}（HiCar ${phone.version ?: "版本未知"}）记着要用 UDP，数据会话用 UDP")
+            return AudioTransport.UDP
+        }
+        val major = phone?.version?.substringBefore('.')?.toIntOrNull()
+        if (major != null && major < TCP_MIN_HICAR_MAJOR) {
+            // HiCar 14 及更早的手机不走 TCP 方式的声音连接：有的不应答，有的应答了却把声音塞进控制连接。
+            // 用 UDP 时它们正常连数据连接、按路号分开送。直接从 UDP 开始，省掉第一次连接试 TCP 的那一段。
+            udpFallback = true
+            note(null, "${phone}（HiCar ${phone.version}）早于 $TCP_MIN_HICAR_MAJOR，数据会话直接用 UDP")
+            return AudioTransport.UDP
+        }
+        return AudioTransport.TCP
+    }
+
+    /** [nowMillis] 为 null 时不判断「应答了却不连」（例如车机自己开不了端口）。 */
+    private fun end(stream: Stream, reason: AudioEndReason, nowMillis: Long?) {
+        val tcpAsked = stream.info.transport == AudioTransport.TCP && !udpFallback &&
+            speaker.transport == AudioTransport.TCP && stream.port != 0 && stream.data == null
+        // 手机对 TCP 方式的 SETUP 一直没有应答、也没连数据端口就拆掉了：它不认 TCP（老鸿蒙），之后改用 UDP。
+        if (tcpAsked && reason == AudioEndReason.PEER_TEARDOWN && stream.answer == null) {
+            udpFallback = true
+            emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.NO_ANSWER))
+        } else if (tcpAsked && nowMillis != null && stream.acceptedAtMillis >= 0 &&
+            nowMillis - stream.acceptedAtMillis >= ACCEPTED_NO_CONNECT_MILLIS
+        ) {
+            // 用 200 应答了，却过了好几秒都不连数据端口：有的手机这样表示不认 TCP。同一次连接里出现两次才改。
+            answeredNoConnect++
+            note(
+                stream.info,
+                "手机应答了 SETUP，但 ${(nowMillis - stream.acceptedAtMillis) / 1000} 秒都没连数据端口" +
+                    "（这次连接第 $answeredNoConnect 次）",
+            )
+            if (answeredNoConnect >= ACCEPTED_NO_CONNECT_SESSIONS) {
+                udpFallback = true
+                emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.ACCEPTED_NO_CONNECT))
+            }
+        }
         stream.data?.finish()
         if (current === stream) current = null
         val pending = setups.entries.iterator()
@@ -358,9 +418,12 @@ internal class SpeakerSession(
         if (reason != AudioEndReason.SESSION_CLOSED) out?.add(DmsdpAction.CloseAudioTransport)
         out?.event(DmsdpEvent.AudioSessionTornDown(stream.info.dataSessionId, reason.label))
         emit(AudioEvent.Ended(stream.info, reason, summary(stream)))
-        // 发了 SETUP 而手机始终没应答：连续多次就是「连上没声音」的已知表现，交上层决定要不要重连。
-        unansweredSetups = if (stream.port != 0 && stream.answer == null) unansweredSetups + 1 else 0
-        if (unansweredSetups > 0) emit(AudioEvent.SetupUnanswered(stream.info, unansweredSetups))
+        // 发了 TCP 的 SETUP 而手机始终没应答：连续多次就是「连上没声音」的已知表现，交上层决定要不要重连。
+        // UDP 会话无应答不计数：版本分流后本来就走 UDP，重连也解决不了，免得把正常的投屏断掉。
+        if (stream.info.transport == AudioTransport.TCP) {
+            unansweredSetups = if (stream.port != 0 && stream.answer == null) unansweredSetups + 1 else 0
+            if (unansweredSetups > 0) emit(AudioEvent.SetupUnanswered(stream.info, unansweredSetups))
+        }
     }
 
     private fun summary(stream: Stream): AudioSummary {
@@ -447,6 +510,16 @@ internal class SpeakerSession(
         const val TRIGGER_FIELD = "msdp_trigger_method"
         const val TRIGGER_OPTIONS = "OPTIONS"
         const val TRIGGER_TEARDOWN = "TEARDOWN"
+        const val TRIGGER_CLOSE = "CLOSE"
+
+        /** 用 200 应答 SETUP 之后，过了这么久还没连数据端口，算一次「应答了却不连」。 */
+        const val ACCEPTED_NO_CONNECT_MILLIS = 5_000L
+
+        /** 声音数据连接先试 TCP 的最低 HiCar 主版本；更早的手机直接用 UDP。 */
+        const val TCP_MIN_HICAR_MAJOR = 15
+
+        /** 同一次连接里「应答了却不连」出现这么多次，就改用 UDP。 */
+        const val ACCEPTED_NO_CONNECT_SESSIONS = 2
 
         /** 数据会话消息里扬声器的服务类型（服务声明里是 4，这里是 3）。 */
         const val DATA_SERVICE_TYPE = "3"
@@ -461,6 +534,9 @@ internal class SpeakerSession(
 
         /** 手机自报的名字最多留这么多字（只给应用显示用）。 */
         private const val MAX_NAME_CHARS = 40
+
+        /** 手机自报的 HiCar 版本最多留这么多字。 */
+        private const val MAX_VERSION_CHARS = 32
 
         /** DataSessionID：十进制整数，可能带负号。 */
         private val SESSION_ID = Regex("-?[0-9]{1,19}")

@@ -77,7 +77,8 @@ class SpeakerSessionTest {
     private fun speakerSession(
         speaker: DmsdpConfig.Speaker = DmsdpConfig.Speaker(),
         audio: AudioRecorder = AudioRecorder(),
-    ): DmsdpSession = encryptedSession(config = Synthetic.config(speaker = speaker), audio = audio).first
+        phoneVersion: String? = null,
+    ): DmsdpSession = encryptedSession(config = Synthetic.config(speaker = speaker, phoneVersion = phoneVersion), audio = audio).first
 
     /** 手机的数据会话触发：头部名是小写，正文是触发字段。 */
     private fun trigger(method: String, sessionId: String = "77", cseq: String = "5", simple: String = "1", extraHeaders: String = ""): ByteArray {
@@ -92,8 +93,12 @@ class SpeakerSessionTest {
     private fun text(send: DmsdpOutput): String = String(phone.openControlFrame(assertIs<DmsdpAction.Send>(send).bytes))
 
     /** 走到 SETUP 已发出（数据端口 40100），返回会话。手机先报设备信息、请求扬声器服务。 */
-    private fun toSetupSent(audio: AudioRecorder, speaker: DmsdpConfig.Speaker = DmsdpConfig.Speaker()): DmsdpSession {
-        val session = speakerSession(speaker, audio)
+    private fun toSetupSent(
+        audio: AudioRecorder,
+        speaker: DmsdpConfig.Speaker = DmsdpConfig.Speaker(),
+        phoneVersion: String? = null,
+    ): DmsdpSession {
+        val session = speakerSession(speaker, audio, phoneVersion)
         session.phoneDeviceInfo()
         session.speakerProfile()
         session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), 1_000)
@@ -313,28 +318,80 @@ class SpeakerSessionTest {
     }
 
     @Test
-    fun consecutiveUnansweredSetupsAreCountedAndAnswerResetsTheStreak() {
+    fun closeIsAnsweredLikeTeardown() {
         val audio = AudioRecorder()
         val session = toSetupSent(audio)
-        // 第一轮：手机不应答，过几秒自己拆掉（无声音时的已知循环）。
+        // 2026-11 实机：手机拆掉数据会话后紧跟着发 CLOSE（我们原来不回，它就一直重来）。
+        val close = session.feed(DmsdpChannel.CONTROL, trigger("CLOSE", cseq = "6"), 2_000)
+        assertEquals(
+            "DMSDP/1.0 200 OK\r\nServiceID: speaker1\r\nServiceType: 3\r\nDataSessionID: 77\r\nCSeq: 6\r\n\r\n",
+            text(close[0]),
+        )
+        assertIs<DmsdpAction.CloseAudioTransport>(close[1])
+        assertEquals(AudioEndReason.PEER_TEARDOWN, audio.only<AudioEvent.Ended>().reason)
+    }
+
+    @Test
+    fun hicarBefore15StartsWithUdp() {
+        val audio = AudioRecorder()
+        val session = speakerSession(audio = audio, phoneVersion = "14.2.0.400")
+        session.phoneDeviceInfo()
+        session.speakerProfile()
+        val opening = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), 1_000)
+        assertEquals(AudioTransport.UDP, assertIs<DmsdpAction.OpenAudioListeners>(opening.last()).transport)
+
+        session.audioListenersReady(40100, 1_050)
+        val setup = audio.only<AudioEvent.SetupSent>()
+        assertEquals(AudioTransport.UDP, setup.stream.transport)
+        val message = String(setup.message, Charsets.UTF_8)
+        assertTrue(message.contains("Transport: RTP/AVP/UDP;unicast;client_port=40100--1"), message)
+        assertFalse(message.contains("TCP: 1"), message)
+        assertTrue(audio.events.any { it is AudioEvent.Note && "早于 15" in it.message })
+    }
+
+    @Test
+    fun hicar15AndLaterStillStartsWithTcp() {
+        val audio = AudioRecorder()
+        val session = speakerSession(audio = audio, phoneVersion = "15.0.0.0")
+        session.phoneDeviceInfo()
+        session.speakerProfile()
+        val opening = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS"), 1_000)
+        assertEquals(AudioTransport.TCP, assertIs<DmsdpAction.OpenAudioListeners>(opening.last()).transport)
+
+        session.audioListenersReady(40100, 1_050)
+        val setup = audio.only<AudioEvent.SetupSent>()
+        assertEquals(AudioTransport.TCP, setup.stream.transport)
+        assertTrue(String(setup.message, Charsets.UTF_8).contains("TCP: 1"))
+    }
+
+    @Test
+    fun unansweredTcpSetupSwitchesToUdpAndAnsweredSetupResetsTheStreak() {
+        val audio = AudioRecorder()
+        val session = toSetupSent(audio)
+        // 第一轮：手机不应答 TCP 的 SETUP，过几秒自己拆掉（无声音时的已知循环）→ 之后改用 UDP，只算一次。
         session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), 9_000)
         assertEquals(1, audio.only<AudioEvent.SetupUnanswered>().consecutive)
-        // 第二轮：换一个会话再触发，还是不应答，连续计数加一。
-        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "90", cseq = "7"), 9_100)
+        assertTrue(audio.events.any { it is AudioEvent.TransportFallback })
+        // 第二轮：同一连接改用 UDP，开端口的要求带着 UDP，SETUP 也不带 TCP 头。
+        val again = session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "90", cseq = "7"), 9_100)
+        assertEquals(AudioTransport.UDP, assertIs<DmsdpAction.OpenAudioListeners>(again.last()).transport)
         session.audioListenersReady(40200, 9_150)
+        assertEquals(AudioTransport.UDP, audio.events.filterIsInstance<AudioEvent.SetupSent>().last().stream.transport)
+        // UDP 无应答不再累计、不再发 SetupUnanswered（重连解决不了，免得把投屏断掉）。
         session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "90", cseq = "8"), 17_000)
-        assertEquals(2, audio.events.filterIsInstance<AudioEvent.SetupUnanswered>().last().consecutive)
-        // 第三轮：这次应答了，计数清零；再无应答时从 1 重数。（应答的 CSeq 取实际发出的 SETUP 的，保活会共用计数器。）
-        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "91", cseq = "9"), 17_100)
-        session.audioListenersReady(40300, 17_150)
-        val setupCSeq = audio.events.filterIsInstance<AudioEvent.SetupSent>().last().cseq
-        session.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: $setupCSeq\r\n\r\n"), 17_200)
-        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "91", cseq = "10"), 18_000)
-        // 第四轮：无应答，从 1 重数。
-        session.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "92", cseq = "11"), 18_100)
-        session.audioListenersReady(40400, 18_150)
-        session.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "92", cseq = "12"), 26_000)
-        assertEquals(1, audio.events.filterIsInstance<AudioEvent.SetupUnanswered>().last().consecutive)
+        assertEquals(1, audio.events.filterIsInstance<AudioEvent.SetupUnanswered>().size)
+
+        // 另一次连接：应答 200 后计数清零；再无应答从 1 重数。
+        val answered = AudioRecorder()
+        val second = toSetupSent(answered)
+        val setupCSeq = answered.events.filterIsInstance<AudioEvent.SetupSent>().last().cseq
+        second.feed(DmsdpChannel.CONTROL, phone.encryptedText("DMSDP/1.0 200 OK\r\nCSeq: $setupCSeq\r\n\r\n"), 2_100)
+        second.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", cseq = "6"), 3_000)
+        assertTrue(answered.events.none { it is AudioEvent.SetupUnanswered })
+        second.feed(DmsdpChannel.CONTROL, trigger("OPTIONS", sessionId = "90", cseq = "7"), 3_100)
+        second.audioListenersReady(40300, 3_150)
+        second.feed(DmsdpChannel.CONTROL, trigger("TEARDOWN", sessionId = "90", cseq = "8"), 11_000)
+        assertEquals(1, answered.events.filterIsInstance<AudioEvent.SetupUnanswered>().last().consecutive)
     }
 
     @Test

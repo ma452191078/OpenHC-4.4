@@ -108,7 +108,7 @@ class ReceiverConfig(
     internal fun authConfig(): HiCarAuthConfig =
         HiCarAuthConfig(identity.authService, deviceId, authEnvelopeVersion, pin)
 
-    internal fun dmsdpConfig(phoneIp: String): DmsdpConfig = DmsdpConfig(
+    internal fun dmsdpConfig(phoneIp: String, phoneVersion: String? = null): DmsdpConfig = DmsdpConfig(
         host = identity.host,
         deviceId = deviceId,
         bluetoothMac = bluetoothText,
@@ -125,6 +125,7 @@ class ReceiverConfig(
         ),
         speaker = audio?.let { DmsdpConfig.Speaker(it.transport, it.codec, it.multiBus, it.aacPhones) },
         mic = mic?.let { DmsdpConfig.Mic(it.profile) },
+        phoneVersion = phoneVersion,
         brandIcon = brandIcon,
         // 临时排查：把手机发来的每条设备记录完整写进日志。查完改回 false。
         dumpDeviceRecords = false,

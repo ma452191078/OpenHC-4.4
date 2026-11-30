@@ -278,6 +278,19 @@ sealed class AudioEvent {
         override fun toString() = "手机没有应答 SETUP（连续第 $consecutive 次），音频通道多半已坏"
     }
 
+    /**
+     * 手机不认 TCP 方式的数据会话：这次连接之后的数据会话改用 UDP，应用应记下这台手机（下次连接直接用 UDP）。
+     * [phone] 认不出时为 null；[reason] 是看出来的依据（[NO_ANSWER] 或 [ACCEPTED_NO_CONNECT]）。
+     */
+    class TransportFallback(val phone: PhoneRef?, val reason: String = NO_ANSWER) : AudioEvent() {
+        override fun toString() = "手机（${phone ?: "认不出是哪台手机"}）$reason，之后的数据会话改用 UDP"
+
+        companion object {
+            const val NO_ANSWER = "不应答 TCP 方式的 SETUP"
+            const val ACCEPTED_NO_CONNECT = "应答了 TCP 方式的 SETUP、却好几次都不连数据端口"
+        }
+    }
+
     /** 手机连上了车机开的数据端口。 */
     class PeerConnected(val stream: AudioStreamInfo, val afterSetupMillis: Long?) : AudioEvent() {
         override fun toString() = "手机连上了数据端口" + (afterSetupMillis?.let { "（发 SETUP 后 ${it}ms）" } ?: "")

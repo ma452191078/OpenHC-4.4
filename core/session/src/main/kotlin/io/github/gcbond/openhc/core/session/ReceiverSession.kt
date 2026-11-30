@@ -7,6 +7,7 @@ import io.github.gcbond.openhc.core.dmsdp.DmsdpChannel
 import io.github.gcbond.openhc.core.dmsdp.DmsdpEvent
 import io.github.gcbond.openhc.core.dmsdp.DmsdpOutput
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioTransport
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
 import io.github.gcbond.openhc.core.dmsdp.audio.MicStreamListener
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
@@ -107,10 +108,14 @@ class ReceiverSession internal constructor(
     private var video: Endpoint? = null
     private var remote: Endpoint? = null
 
-    /** 音频数据会话的监听（数据端口 P）；它接受的连接是 [Endpoint.accept]。 */
+    /** 音频数据会话的监听（数据端口 P）；它接受的连接是 [Endpoint.accept]。UDP 时这个端点本身就是收包端点。 */
     private var audioListener: Endpoint? = null
     private var audioPort = 0
     private var audioAttempts = 0
+
+    /** 这次音频数据会话走 UDP（数据端口收数据报，不 accept）；收到过第一个数据报。 */
+    private var audioUdp = false
+    private var audioUdpHeard = false
 
     /** 麦克风数据会话的监听；它接受的连接（手机连进来）是 [Endpoint.accept]。 */
     private var micListener: Endpoint? = null
@@ -129,6 +134,9 @@ class ReceiverSession internal constructor(
 
     /** 认证给的 16 字节会话密钥：交给 dmsdp 和 hisight（它们各自复制）后清零。 */
     private var sessionKey: ByteArray? = null
+
+    /** 手机报的 HiCar 版本：有线来自自己的认证，无线来自蓝牙上的认证（[ControlLink.phoneVersion]）。 */
+    private var phoneVersion: String? = link.phoneVersion
 
     /** 等认证监听开好的业务 19 请求。 */
     private val pendingAuthRequests = ArrayList<NearbyOutput.SocketRequest>()
@@ -197,7 +205,8 @@ class ReceiverSession internal constructor(
 
     override fun onListening(id: Int, port: Int, nowMillis: Long): List<SessionOutput> = session { out ->
         val ep = endpoints[id] ?: return@session
-        if (ep.kind != Kind.LISTENER || ep.state != State.OPENING) return@session
+        val bound = ep.kind == Kind.LISTENER || (ep.kind == Kind.UDP && ep === audioListener)
+        if (!bound || ep.state != State.OPENING) return@session
         ep.state = State.OPEN
         ep.port = port
         when (ep) {
@@ -231,7 +240,7 @@ class ReceiverSession internal constructor(
             authConn -> auth = layers.auth()
             dmsdpConn -> {
                 val key = checkNotNull(sessionKey) { "认证成功之前不该开业务 20 监听" }
-                val layer = layers.dmsdp(key, remoteHost)
+                val layer = layers.dmsdp(key, remoteHost, phoneVersion)
                 dmsdp = layer
                 handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.SESSION, nowMillis) }, out)
             }
@@ -302,14 +311,24 @@ class ReceiverSession internal constructor(
         }
 
     /**
-     * UDP 保活数据报。格式不对时直接结束会话：保活 socket 已 connect 到手机，只会收到手机的包，格式不对说明两端对不上。
+     * UDP 数据报：保活端点照旧；音频数据会话走 UDP 时，第一个数据报当作手机开始发了（先通知 dmsdp「已连上」），
+     * 之后每个数据报是完整的一帧，按到达顺序喂。其他 socket 不该收到数据报，忽略。
      */
     override fun onDatagram(id: Int, data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<SessionOutput> =
         session { out ->
             val ep = endpoints[id] ?: return@session
-            if (ep !== keepAlive || ep.state != State.OPEN) return@session
+            if (ep.state != State.OPEN) return@session
             val layer = checkNotNull(dmsdp)
-            handleDmsdp(call(SessionLayer.DMSDP) { layer.onDatagram(data, offset, length, nowMillis) }, out)
+            when {
+                ep === keepAlive -> handleDmsdp(call(SessionLayer.DMSDP) { layer.onDatagram(data, offset, length, nowMillis) }, out)
+                ep === audioListener && ep.kind == Kind.UDP -> {
+                    if (!audioUdpHeard) {
+                        audioUdpHeard = true
+                        handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.AUDIO, nowMillis) }, out)
+                    }
+                    handleDmsdp(call(SessionLayer.DMSDP) { layer.feed(DmsdpChannel.AUDIO, data, offset, length, nowMillis) }, out)
+                }
+            }
         }
 
     override fun onClosed(id: Int, nowMillis: Long): List<SessionOutput> = session { out ->
@@ -552,6 +571,7 @@ class ReceiverSession internal constructor(
                     sessionKey = a.sessionKey.copyOf()
                     a.sessionKey.fill(0)
                     authSucceeded = true
+                    phoneVersion = a.phoneVersion
                     out.add(SessionEvent.Authenticated(a.mode))
                     if (pendingDmsdpRequests.isNotEmpty()) {
                         val waiting = ArrayList(pendingDmsdpRequests)
@@ -589,7 +609,7 @@ class ReceiverSession internal constructor(
                 is DmsdpAction.OpenKeepAliveSocket -> openKeepAlive(o.remotePort, out)
                 is DmsdpAction.Connect -> diag(SessionLayer.DMSDP, "文件分享没有启用，忽略连接请求（${o.channel}）", out)
                 is DmsdpAction.Close -> close(dmsdpEndpoint(o.channel), out)
-                DmsdpAction.OpenAudioListeners -> openAudioListeners(out)
+                is DmsdpAction.OpenAudioListeners -> openAudioListeners(o.transport == AudioTransport.UDP, out)
                 DmsdpAction.CloseAudioTransport -> closeAudio(out)
                 DmsdpAction.OpenMicListener -> openMicListener(out)
                 DmsdpAction.CloseMicTransport -> closeMic(out)
@@ -639,19 +659,27 @@ class ReceiverSession internal constructor(
 
     /**
      * dmsdp 要为音频数据会话开端口：先关掉上一次的，再在车机 IP 上开数据端口（偶数 P）。
-     * SETUP 里写 `client_port=P--1`（第二个是 RTCP 口，写 -1 表示不建），手机先回 200 再连 P。
+     * SETUP 里写 `client_port=P--1`（第二个是 RTCP 口，写 -1 表示不建）：TCP 时手机先回 200 再连 P；
+     * UDP 时手机直接把包发到 P。
      */
-    private fun openAudioListeners(out: Out) {
+    private fun openAudioListeners(udp: Boolean, out: Out) {
         closeAudio(out)
         audioAttempts = 0
+        audioUdp = udp
         tryAudioPorts(out)
     }
 
+    /** TCP 时开监听；UDP 时绑 UDP 端口收数据报（手机不连，直接往这里发）。 */
     private fun tryAudioPorts(out: Out) {
         audioAttempts++
         val port = AUDIO_PORT_MIN + 2 * config.random.nextInt((AUDIO_PORT_MAX - AUDIO_PORT_MIN) / 2 + 1)
         audioPort = port
-        audioListener = listen(SessionChannel.AUDIO, config.localIp, port, null, out)
+        audioUdpHeard = false
+        audioListener = if (audioUdp) {
+            bindUdp(SessionChannel.AUDIO, config.localIp, port, out)
+        } else {
+            listen(SessionChannel.AUDIO, config.localIp, port, null, out)
+        }
     }
 
     /** 监听开好了才交回 dmsdp 发 SETUP（先监听、后通告）。 */
@@ -679,7 +707,8 @@ class ReceiverSession internal constructor(
             }
             return
         }
-        val connection = ep === audioListener?.accept
+        // UDP 时数据端口本身就是「连接」：收到过数据报之后出错，按数据连接断开处理。
+        val connection = ep === audioListener?.accept || (ep === audioListener && ep.kind == Kind.UDP && audioUdpHeard)
         val wasOpen = ep.state == State.OPEN
         close(ep, out)
         diag(SessionLayer.SESSION, "${ep.channel.label}出错（$message），只影响声音", out)
@@ -690,6 +719,8 @@ class ReceiverSession internal constructor(
         for (ep in listOf(audioListener?.accept, audioListener)) close(ep, out)
         audioListener = null
         audioPort = 0
+        audioUdp = false
+        audioUdpHeard = false
     }
 
     private fun isAudio(ep: Endpoint): Boolean = ep === audioListener || ep === audioListener?.accept
@@ -893,6 +924,13 @@ class ReceiverSession internal constructor(
     private fun newEndpoint(channel: SessionChannel, kind: Kind): Endpoint {
         val ep = Endpoint(ids.next(), channel, kind)
         endpoints[ep.id] = ep
+        return ep
+    }
+
+    /** 绑一个 UDP 端口收数据报（音频数据会话走 UDP 时用）：开好交 onListening，之后的数据报走 onDatagram。 */
+    private fun bindUdp(channel: SessionChannel, host: String, port: Int, out: Out): Endpoint {
+        val ep = newEndpoint(channel, Kind.UDP)
+        out.add(SessionAction.BindUdp(ep.id, channel, host, port))
         return ep
     }
 

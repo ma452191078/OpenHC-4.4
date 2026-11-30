@@ -13,6 +13,7 @@ import io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioPacket
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioTransport
 import io.github.gcbond.openhc.core.dmsdp.audio.CarAudioFocus
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
 import java.io.ByteArrayOutputStream
@@ -56,7 +57,7 @@ class AudioSessionTest {
             layers.dmsdp.onFeed = { channel, text ->
                 when {
                     channel == DmsdpChannel.CONTROL && text == "audio" ->
-                        listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "audio-200".bytes()), DmsdpAction.OpenAudioListeners)
+                        listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "audio-200".bytes()), DmsdpAction.OpenAudioListeners(AudioTransport.TCP))
                     channel == DmsdpChannel.CONTROL && text == "audio-teardown" ->
                         listOf(DmsdpAction.CloseAudioTransport, DmsdpEvent.AudioSessionTornDown("77", "测试"))
                     else -> original(channel, text)
@@ -109,6 +110,49 @@ class AudioSessionTest {
 
         fun writes(outputs: List<SessionOutput>) = outputs.filterIsInstance<SessionAction.Write>().map { it.bytes.text() }
         fun closes(outputs: List<SessionOutput>) = outputs.filterIsInstance<SessionAction.Close>().map { it.id }
+
+        /** 让 dmsdp 这次要求用 UDP 开音频端口。 */
+        fun useUdpAudio() {
+            val original = layers.dmsdp.onFeed
+            layers.dmsdp.onFeed = { channel, text ->
+                if (channel == DmsdpChannel.CONTROL && text == "audio") {
+                    listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "audio-200".bytes()), DmsdpAction.OpenAudioListeners(AudioTransport.UDP))
+                } else {
+                    original(channel, text)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun udpDataPortIsBoundAndTheFirstDatagramConnects() {
+        val d = Driver()
+        d.toDeviceReady()
+        d.useUdpAudio()
+        val out = d.data(SessionChannel.DMSDP_CONTROL, "audio")
+        val bind = out.filterIsInstance<SessionAction.BindUdp>().single()
+        assertEquals(SessionChannel.AUDIO, bind.channel)
+        assertEquals(Synthetic.LOCAL_IP, bind.localHost)
+        assertEquals(0, bind.localPort % 2, "数据端口是偶数")
+        assertTrue(out.none { it is SessionAction.Listen }, "UDP 不开 TCP 监听")
+
+        // 绑好后把端口交回 dmsdp（SETUP 里写 client_port=P--1），然后手机往这里发。
+        val bound = d.record(d.session.onListening(bind.id, bind.localPort, d.now))
+        assertEquals(listOf("setup:${bind.localPort}"), d.writes(bound))
+        assertTrue(d.layers.calls.none { it == "dmsdp.onConnected(AUDIO)" }, "还没收到数据报，不算连上")
+
+        val first = d.record(d.session.onDatagram(bind.id, "frame".bytes(), 0, 5, d.now))
+        assertEquals(1, d.layers.calls.count { it == "dmsdp.onConnected(AUDIO)" }, "第一个数据报当作手机开始发了")
+        assertTrue("dmsdp.feed(AUDIO,frame)" in d.layers.calls, "数据报原样交给 dmsdp：$first")
+
+        d.record(d.session.onDatagram(bind.id, "more".bytes(), 0, 4, d.now))
+        assertEquals(1, d.layers.calls.count { it == "dmsdp.onConnected(AUDIO)" }, "只报一次连上")
+        assertTrue("dmsdp.feed(AUDIO,more)" in d.layers.calls)
+
+        // 收过数据报之后出错：按音频连接断开处理，但不结束会话。
+        d.record(d.session.onIoError(bind.id, "测试出错", d.now))
+        assertTrue("dmsdp.onClosed(AUDIO)" in d.layers.calls)
+        assertFalse(d.session.isEnded)
     }
 
     @Test
@@ -257,7 +301,7 @@ class AudioSessionTest {
         val fake = FakeLayers()
         override fun nearby(): NearbyLayer = fake.nearby()
         override fun auth(): AuthLayer = fake.auth()
-        override fun dmsdp(sessionKey: ByteArray, phoneIp: String) = real.dmsdp(sessionKey, phoneIp)
+        override fun dmsdp(sessionKey: ByteArray, phoneIp: String, phoneVersion: String?) = real.dmsdp(sessionKey, phoneIp, phoneVersion)
         override fun hisight(sessionKey: ByteArray, sink: AccessUnitSink) = fake.hisight(sessionKey, sink)
     }
 
