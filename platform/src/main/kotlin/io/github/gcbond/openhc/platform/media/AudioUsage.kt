@@ -84,11 +84,16 @@ fun AudioUsage.attributes(): AudioAttributes {
 
 /**
  * 4.4 fork：安卓 5.0（API 21）前的系统没有 AudioAttributes，音轨和音频焦点都还按旧的 stream type 走。
- * 把用途映射过去：媒体、导航、提示与语音都跟媒体音量走，通话用通话流（车机的回声消除认这一路），铃声用铃声流。
+ * 把用途映射过去：媒体、导航、提示与语音都跟媒体音量走，铃声用铃声流。
  * 常量都是编译期内联的整数，4.4 上不会因为引用这个函数加载 [AudioAttributes] 一类的类。
+ *
+ * 通话也走媒体流（2026-11-30 实测）：原走 STREAM_VOICE_CALL，ECARX 车机（安卓 4.4）这条通道不出声——
+ * 音轨时间戳在推进、系统音量档也不是 0，但扬声器没有声音，而且车机通话服务（回声消除）还会在通话期间反复抢走
+ * 它的焦点把它压成静音。手机上微信视频这类 VOIP 通话被 HiCar 路由给车机的正是这一路，走媒体流后车机能听到对方
+ * （上行麦克风不受影响：HiCar 这条链路本来就没有麦克风回传，想双向通话要在微信里切「车载蓝牙」，走 HFP）。
  */
 fun AudioUsage.legacyStreamType(): Int = when (this) {
-    AudioUsage.CALL -> AudioManager.STREAM_VOICE_CALL
+    AudioUsage.CALL -> AudioManager.STREAM_MUSIC
     AudioUsage.RINGTONE -> AudioManager.STREAM_RING
     else -> AudioManager.STREAM_MUSIC
 }

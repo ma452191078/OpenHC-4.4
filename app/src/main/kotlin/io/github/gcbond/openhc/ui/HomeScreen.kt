@@ -834,17 +834,20 @@ internal class HomeScreen(
         setNote(parts, "")
     }
 
-    /** 有线各阶段的按钮（授权 / 重置配对 / 开始 / 回投屏 / 立即重试；投屏中才给停止）。 */
+    /** 有线各阶段的按钮（授权 / 重置配对 / 开始 / 回投屏 / 立即重试；连接过程与投屏中给停止）。 */
     private fun wiredButtonList(state: ConnectionUiState): List<HomeButton> {
         val startEnabled = identity is IdentityLoader.Result.Loaded
         return when {
             state.phase != Phase.IDLE -> buildList {
                 if (state.phase == Phase.PROJECTING) {
                     add(button(R.string.action_show_projection) { onShowProjection() })
-                    add(button(R.string.action_stop, primary = false) { actions.onStop() })
                 }
                 if (state.phase == Phase.REPLUG_REQUIRED) {
                     add(button(R.string.action_retry_now, primary = false) { actions.onRetryNow() })
+                }
+                // 连接过程（准备、握手、等授权）也能手动终止：卡住时不用干等超时。收尾中和等拔线重插的不给。
+                if (state.phase != Phase.STOPPING && state.phase != Phase.REPLUG_REQUIRED) {
+                    add(button(R.string.action_stop, primary = false) { actions.onStop() })
                 }
             }
             else -> when (state.notice) {
@@ -1306,10 +1309,14 @@ internal class HomeScreen(
             // 二维码页：连成功过手机时给一个「自动重连」，车主不用扫码也能让车机主动拨它。
             phase == WirelessPhase.WAITING_FOR_SCAN && wirelessPreferences.knownPhoneList.isNotEmpty() -> listOf(
                 button(R.string.wireless_action_reconnect) { actions.onWirelessReconnect() },
+                button(R.string.action_stop, primary = false) { actions.onWirelessStop() },
             )
             phase != WirelessPhase.IDLE -> buildList {
                 if (phase == WirelessPhase.PROJECTING) {
                     add(button(R.string.action_show_projection) { onShowProjection() })
+                }
+                // 准备中、等扫码、连接中都能手动终止：连不上（卡在握手、授权）时不用干等超时。收尾中不给（已经在停了）。
+                if (phase != WirelessPhase.STOPPING) {
                     add(button(R.string.action_stop, primary = false) { actions.onWirelessStop() })
                 }
             }

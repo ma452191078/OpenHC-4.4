@@ -110,17 +110,32 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
         for (command in commands) {
             when (command) {
                 is AudioFocusPolicy.Command.Request -> {
-                    val result = request(command.usage, command.gain)
-                    listener.onLog("音频焦点：$command → ${result.label()}")
-                    execute(policy.requestResult(command.usage, result, now()))
+                    // 通话不向系统申请焦点（2026-11-30 实测）：它和媒体同走 STREAM_MUSIC 后，申请会互相顶——
+                    // 手机随后为媒体申请焦点时，系统把通话判 LOSS，通话被静音且不再恢复（AudioFlinger 里音轨音量恒为 -Inf）。
+                    // 车机端替它把焦点虚拟持有：策略状态机照常走（挂断按短暂焦点放掉），但碰不到系统焦点，
+                    // 通话一路放到底，不受焦点竞争静音。车机上压媒体交给手机 HiCar 的通话提示（手机端它自己会让路）。
+                    if (command.usage == AudioUsage.CALL) {
+                        listener.onLog("音频焦点：$command（通话不申请系统焦点，直接当作拿到）")
+                        execute(policy.requestResult(command.usage, AudioFocusPolicy.Result.GRANTED, now()))
+                    } else {
+                        val result = request(command.usage, command.gain)
+                        listener.onLog("音频焦点：$command → ${result.label()}")
+                        execute(policy.requestResult(command.usage, result, now()))
+                    }
                 }
                 is AudioFocusPolicy.Command.Abandon -> {
                     abandon(command.usage)
                     listener.onLog("音频焦点：$command")
                 }
                 is AudioFocusPolicy.Command.Volume -> {
-                    listener.onLog("音频焦点：$command")
-                    listener.onVolume(command.usage, command.level.volume)
+                    // 通话的音量不受焦点管理（静音、压低都不应用）：通话期间车机系统往这个用途发各种焦点变化，
+                    // 它被反复压成静音（AudioFlinger 里 -Inf）就是从这里来的。通话只按 NORMAL 放。
+                    if (command.usage == AudioUsage.CALL && command.level != AudioFocusPolicy.Level.NORMAL) {
+                        listener.onLog("音频焦点：$command（通话不受焦点静音，忽略）")
+                    } else {
+                        listener.onLog("音频焦点：$command")
+                        listener.onVolume(command.usage, command.level.volume)
+                    }
                 }
                 is AudioFocusPolicy.Command.NotifyPhone -> {
                     listener.onLog("音频焦点：$command")
@@ -191,11 +206,8 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
     private fun now(): Long = SystemClock.elapsedRealtime()
 
     private companion object {
-        fun streamOf(usage: AudioUsage): Int = when (usage) {
-            AudioUsage.CALL -> AudioManager.STREAM_VOICE_CALL
-            AudioUsage.RINGTONE -> AudioManager.STREAM_RING
-            else -> AudioManager.STREAM_MUSIC
-        }
+        /** 焦点按音轨同一个 stream 申请（4.4 上通话也走媒体流，见 [legacyStreamType]），免得焦点域和音量档对不上。 */
+        fun streamOf(usage: AudioUsage): Int = usage.legacyStreamType()
 
         fun changeOf(change: Int): AudioFocusPolicy.Change? = when (change) {
             AudioManager.AUDIOFOCUS_GAIN, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
