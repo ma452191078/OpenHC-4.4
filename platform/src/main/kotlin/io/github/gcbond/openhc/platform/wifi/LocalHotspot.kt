@@ -847,8 +847,8 @@ class LocalHotspotOwner private constructor(context: Context) {
     private fun now() = SystemClock.elapsedRealtime()
 
     companion object {
-        /** 热点开好后等网卡上出现地址的上限。 */
-        const val ADDRESS_WAIT_MS = 3_000L
+        /** 热点开好后等网卡上出现地址的上限（部分车机实测要 4 秒多，留足余量）。 */
+        const val ADDRESS_WAIT_MS = 8_000L
         const val ADDRESS_POLL_MS = 100L
 
         /** 挂上了热点信息回调时，系统开好热点后等它回报实际频率和 BSSID 的上限（到点按推测）。 */
