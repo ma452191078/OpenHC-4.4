@@ -136,6 +136,7 @@ internal class Recorder : AudioDepacketizer.Output {
     var unknownHead: ByteArray? = null
     val payloads = ArrayList<ByteArray>()
     val sequences = ArrayList<Int>()
+    val lanes = ArrayList<Long>()
     val buses = ArrayList<Int>()
     val usages = ArrayList<Int>()
     val orders = ArrayList<PcmByteOrder>()
@@ -155,6 +156,7 @@ internal class Recorder : AudioDepacketizer.Output {
     override fun onPacket(packet: AudioPacket) {
         payloads += packet.copyPayload()
         sequences += packet.sequence
+        lanes += packet.lane
         buses += packet.bus
         usages += packet.usage
         orders += packet.byteOrder

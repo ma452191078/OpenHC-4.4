@@ -1,7 +1,9 @@
 package io.github.gcbond.openhc.audio
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioBus
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioCodec
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEndReason
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent
@@ -39,6 +41,8 @@ import java.util.EnumMap
 internal class AudioOutput(
     context: Context,
     private val attemptId: Int,
+    /** 无线连接：音乐和导航多垫 [WIRELESS_CUSHION_MILLIS]（[AudioTuning.withCushion]），电话、提示与语音、铃声不垫。 */
+    private val wireless: Boolean = false,
     /** 我们是不是在替手机拿着媒体焦点，变化时在焦点线程上回调（媒体按钮会话跟着它建和关）。 */
     private val mediaFocusChanged: (Boolean) -> Unit = {},
     /** 把车机的焦点变化告诉手机（实现方投到协议线程上发）。 */
@@ -50,6 +54,35 @@ internal class AudioOutput(
     private val lock = Any()
     private val prefs = AudioPreferences(app)
     private val tuning: AudioTuning = prefs.playbackTuning()
+
+    /**
+     * 播视频时的音乐参数：**中等厚度**，兼顾音画同步和不断音。
+     *
+     * 不能直接用默认那套：默认起播 80ms、音轨 40ms，是给「纯听音乐、延迟越低越好」准备的。
+     * 无线链路抖动比这大，缓冲薄到 80ms 会频繁欠载、重新起播，听起来声音抢在画面前面，
+     * 而且欠载重建会占着低延迟输出路径，和视频解码抢 CPU，画面跟着卡。
+     *
+     * 也不能用纯音乐的厚缓冲（无线还要再多垫 [WIRELESS_CUSHION_MILLIS]）：总延迟接近一秒，
+     * 就是音画不同步。这里取中间值，并且**不申请低延迟输出**，让系统用普通缓冲，抗抖动更稳。
+     */
+    private val videoTuning: AudioTuning = prefs.playbackTuning().let {
+        AudioTuning(
+            startMillis = 250,
+            targetMillis = 350,
+            maxMillis = 800,
+            trackMillis = 150,
+            startWindowMillis = 0,
+            trimHoldMillis = 600_000,
+            extraDelayMillis = it.extraDelayMillis,
+            lowLatency = false,
+            mediaStream = it.mediaStream,
+            navigationStream = it.navigationStream,
+        )
+    }
+
+    /** 视频这会儿在不在出帧（[onVideoActive]）：只影响之后新建的音乐播放器。 */
+    @Volatile
+    private var videoActive = false
 
     /** 抓包到第一次有音频回调时才建（没声明扬声器、手机没要声音的连接不用开线程和文件）。 */
     private var capture: AudioCapture? = null
@@ -64,10 +97,13 @@ internal class AudioOutput(
     private var closed = false
     private var muted = 0L
 
-    private data class StreamKey(val dataSessionId: String, val ssrc: Long, val route: AudioRoute)
+    /** 最近一次收到控制连接上的声音（[AudioStreamInfo.CONTROL_SESSION_ID] 开头的会话）的时刻。 */
+    private var lastControlAudioAt = 0L
+
+    private data class StreamKey(val dataSessionId: String, val lane: Long, val route: AudioRoute)
 
     /** 一路声音。[sounding] 跟着播放器的「开始出声 / 放空」走，焦点按它算这个用途还在不在响。 */
-    private inner class Stream(val key: StreamKey, val usage: AudioUsage, val bus: Int) : AudioPlayer.Listener {
+    private inner class Stream(val key: StreamKey, val usage: AudioUsage) : AudioPlayer.Listener {
         lateinit var player: AudioPlayer
         var packets = 0L
         private var sounding = false
@@ -102,7 +138,7 @@ internal class AudioOutput(
             player.close()
         }
 
-        fun label(): String = "${key.route.label}（${if (bus >= 0) "第 $bus 路" else "SSRC ${key.ssrc}"}）"
+        fun label(): String = "${key.route.label}（${AudioBus.laneLabel(key.lane)}）"
     }
 
     override fun onAudioEvent(event: AudioEvent) {
@@ -119,7 +155,7 @@ internal class AudioOutput(
                 }
                 if (phase != null) focusController()?.callStateChanged(phase)
             }
-            is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active)
+            is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active, voiceIsSeparate())
             is AudioEvent.StreamRouted ->
                 if (event.unknownUsage) Log.w(TAG, "[$attemptId] SSRC ${event.ssrc} 带的用途 ${event.usage} 不认识，按媒体放")
             is AudioEvent.CodecVerdict -> onVerdict(event)
@@ -127,8 +163,12 @@ internal class AudioOutput(
             is AudioEvent.Ended -> {
                 stopSession(event.stream.dataSessionId, "数据会话结束（${event.reason.label}）")
                 // 手机拆掉数据会话就是不放了：焦点一并放掉（通话中的通话焦点除外），它重新出声时会再要；被新的替换时不放。
+                // 例外：声音正在走控制连接时（老鸿蒙），手机每隔几秒就拆一次没连上的数据会话，声音却一直在放，这时不放焦点，
+                // 焦点跟着控制连接那一路的出声、停声走。只看最近 [CONTROL_AUDIO_ACTIVE_MS] 内有没有收到：纯血鸿蒙只在数据连接
+                // 连上前从控制连接送一点，之后照常放焦点。
                 if (event.reason == AudioEndReason.PEER_TEARDOWN || event.reason == AudioEndReason.LISTEN_FAILED) {
-                    synchronized(lock) { focus }?.dataSessionEnded()
+                    val since = SystemClock.elapsedRealtime() - synchronized(lock) { lastControlAudioAt }
+                    if (since > CONTROL_AUDIO_ACTIVE_MS) synchronized(lock) { focus }?.dataSessionEnded()
                 }
             }
             is AudioEvent.PeerClosed -> stopSession(event.stream.dataSessionId, "数据连接断开")
@@ -159,6 +199,7 @@ internal class AudioOutput(
                 return
             }
             val stream = streamFor(packet, stale) ?: return
+            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(
@@ -177,6 +218,18 @@ internal class AudioOutput(
                 )
             }
         }
+    }
+
+    /**
+     * 视频开始/停止出帧时由视频侧调用。
+     *
+     * 只影响**之后新建**的音乐播放器：已经在播的播放器换缓冲要重建音轨，会断一下声音，比不同步更难受。
+     * 实际使用中投屏时视频流一直在，第一个音乐播放器建出来就是对的。
+     */
+    fun onVideoActive(active: Boolean) {
+        if (videoActive == active) return
+        videoActive = active
+        Log.i(TAG, "[$attemptId] 视频${if (active) "开始出帧，音乐改用薄缓冲（保证音画同步）" else "停止出帧，音乐恢复厚缓冲"}")
     }
 
     /** 连接结束：停掉播放、放掉焦点、写完抓包。只在调度线程上调用（执行器已经停了，不会再有回调）。 */
@@ -233,6 +286,17 @@ internal class AudioOutput(
     }
 
     /**
+     * 手机有没有把语音助手（提示与语音）单独分流成一路。
+     *
+     * 分流时回答在独立的一路上，压低媒体那一路（音乐）才能听清；不分流时提示音、音乐、回答全混在媒体一路，
+     * 压低媒体等于把回答自己也压到 30%——实测鸿蒙 NEXT 和 4.2 都不分流，表现就是「助手回答声音很小、
+     * 但点击的提示音正常」。所以只有看到真的建出过「提示与语音」的播放器，才算分流。
+     */
+    private fun voiceIsSeparate(): Boolean = synchronized(lock) {
+        streams.values.any { it.usage == AudioUsage.ASSISTANT }
+    }
+
+    /**
      * 手机的焦点消息交给焦点控制，带着手机要的焦点类型（不分流的手机播报导航时要的是「短暂、压低别人」，
      * 不能因此长期拿走车机收音机的焦点）。分流消息按它的用途。老式消息（type 1～5）：通话、铃声按各自的用途
      * （它们本来就是单独一路）；别的用途手机不分流时混在媒体里，一律当媒体——只有说的确实是媒体（或用途不明）的放弃
@@ -275,7 +339,7 @@ internal class AudioOutput(
      */
     private fun streamFor(packet: AudioPacket, stale: MutableList<Stream>): Stream? {
         val info = packet.stream
-        val key = StreamKey(info.dataSessionId, packet.ssrc, packet.route)
+        val key = StreamKey(info.dataSessionId, packet.lane, packet.route)
         streams[key]?.let { existing ->
             if (existing.player.format.encoding == encodingOf(packet.codec)) return existing
             streams.remove(key)
@@ -292,14 +356,23 @@ internal class AudioOutput(
             return unsupported(info, e.message ?: "格式不支持")
         }
         val usage = usageOf(packet.route)
-        val stream = Stream(key, usage, packet.bus)
-        stream.player = AudioPlayer(format, stream, tuning, usage)
+        val stream = Stream(key, usage)
+        // 播视频时音乐用专门的中等厚度参数（[videoTuning]）：默认那套太薄会欠载抢拍，
+        // 纯音乐那套太厚又差一秒。纯听音乐时照旧，无线再多垫一点。
+        val videoThin = videoActive && usage == AudioUsage.MEDIA
+        val cushioned = wireless && !videoThin && (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION)
+        val chosen = when {
+            videoThin -> videoTuning
+            cushioned -> tuning.withCushion(WIRELESS_CUSHION_MILLIS)
+            else -> tuning
+        }
+        stream.player = AudioPlayer(format, stream, chosen, usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
         streams[key] = stream
         Log.i(
             TAG,
             "[$attemptId] 建播放器：${stream.label()}，$format，音轨用途 ${usage.label}" +
-                "（按载荷判断是 ${packet.codec.label}，声明的是 ${info.codec.label}）；$tuning",
+                "（按载荷判断是 ${packet.codec.label}，声明的是 ${info.codec.label}）；${stream.player.tuning}",
         )
         return stream
     }
@@ -327,6 +400,12 @@ internal class AudioOutput(
 
         /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */
         const val STATS_EVERY = 500L
+
+        /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
+        const val WIRELESS_CUSHION_MILLIS = 300
+
+        /** 控制连接上的声音这么久之内收到过，就算还在放。 */
+        private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L
 
         fun encodingOf(codec: AudioCodec): AudioPlayer.Encoding =
             if (codec == AudioCodec.PCM) AudioPlayer.Encoding.PCM_16 else AudioPlayer.Encoding.AAC

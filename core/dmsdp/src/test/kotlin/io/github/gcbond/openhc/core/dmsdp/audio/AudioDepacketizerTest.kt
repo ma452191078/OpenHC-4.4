@@ -469,6 +469,111 @@ class AudioDepacketizerTest {
         assertEquals(1, recorder.notes.count { "包尾" in it && "多 4 字节" in it }, "尾巴只提示一次")
     }
 
+    /**
+     * 带包尾路号的一包载荷：12 字节头（第 1 字节位置标记、第 2～3 字节 `01 01`、第 5 字节组内序号、第 10～11 字节数据长度）
+     * + 256 帧 PCM + 4 字节小端路号。数值都是合成的。
+     */
+    private fun markedPcm(index: Int, trailerBus: Int): ByteArray {
+        val data = AudioSynthetic.pcm(index * 256, frames = 256)
+        val header = ByteArray(PayloadHeader.SIZE)
+        header[1] = (if (index % 4 == 0) 1 else 2).toByte()
+        header[2] = 1
+        header[3] = 1
+        header[5] = (index % 4).toByte()
+        header[10] = (data.size ushr 8).toByte()
+        header[11] = data.size.toByte()
+        val trailer = ByteArray(PayloadHeader.TRAILER_BUS_BYTES) { (trailerBus ushr (8 * it)).toByte() }
+        return header + data + trailer
+    }
+
+    @Test
+    fun trailerBusRules() {
+        val payload = markedPcm(0, 0x0102)
+        assertEquals(0x0102L, PayloadHeader.trailerBus(payload, 0, payload.size), "小端")
+        val shifted = byteArrayOf(7, 7) + payload
+        assertEquals(0x0102L, PayloadHeader.trailerBus(shifted, 2, payload.size), "按偏移读")
+        val wrongLength = payload.copyOf().also { it[11] = 0x10 }
+        assertEquals(0x0102L, PayloadHeader.trailerBus(wrongLength, 0, wrongLength.size), "头里声明的长度不作数")
+        val unmarked = payload.copyOf().also { it[3] = 0 }
+        assertEquals(-1, PayloadHeader.trailerBus(unmarked, 0, unmarked.size), "第 3 字节为 0：没有包尾路号")
+        val otherMark = payload.copyOf().also { it[2] = 2 }
+        assertEquals(-1, PayloadHeader.trailerBus(otherMark, 0, otherMark.size), "第 2 字节不是 1")
+        val notHeader = payload.copyOf().also { it[0] = 5 }
+        assertEquals(-1, PayloadHeader.trailerBus(notHeader, 0, notHeader.size), "第 0 字节不是 0：不是头")
+        val noPosition = payload.copyOf().also { it[1] = 0 }
+        assertEquals(-1, PayloadHeader.trailerBus(noPosition, 0, noPosition.size), "第 1 字节不在 1～3：不是头")
+        assertEquals(-1, PayloadHeader.trailerBus(payload, 0, PayloadHeader.SIZE + 3), "装不下头和包尾")
+        assertEquals(0L, PayloadHeader.trailerBus(payload.copyOf(PayloadHeader.SIZE + 4), 0, PayloadHeader.SIZE + 4), "只有头和包尾")
+    }
+
+    /**
+     * 带包尾路号时按包尾分路：同一个 SSRC 上包尾路号不同是两路，各自计序号、不算跳变；路号（选声道用的）也按包尾。
+     * SSRC 在带不带附加标志位（第 14 位）之间来回换不影响。
+     */
+    @Test
+    fun trailerBusDecidesTheLaneAndTheBus() {
+        val plain = 0x0001_03EBL
+        val flagged = 0x0001_43EBL
+        // SSRC、序号、包尾路号
+        val order = listOf(
+            Triple(plain, 2540, 8), Triple(plain, 2541, 8), Triple(plain, 2542, 8), Triple(plain, 2543, 8),
+            Triple(flagged, 0, 0), Triple(flagged, 1, 0), Triple(flagged, 2544, 8), Triple(flagged, 2545, 8),
+            Triple(flagged, 2, 0), Triple(flagged, 3, 0), Triple(plain, 2546, 8), Triple(flagged, 2547, 8),
+        )
+        var bytes = ByteArray(0)
+        order.forEachIndexed { i, (ssrc, sequence, bus) ->
+            bytes += AudioSynthetic.frame(FrameKind.LENGTH32, AudioSynthetic.rtp(sequence, markedPcm(i, bus), ssrc = ssrc))
+        }
+        val recorder = Recorder()
+        val depacketizer = depacketizer(recorder)
+        depacketizer.feedInPieces(bytes)
+        assertNotNull(recorder.framing, recorder.unknownReason)
+        assertEquals(order.map { it.second }, recorder.sequences)
+        assertEquals(order.map { 1000L + it.third }, recorder.lanes)
+        assertEquals(order.map { it.third }, recorder.buses, "路号按包尾，不按 SSRC 里的第 3 路")
+        assertEquals(0, depacketizer.sequenceGaps, "两路交替不算跳变")
+        assertTrue(recorder.payloads.all { it.size == 1024 }, "头和包尾都不进声音数据")
+        assertEquals(order.size.toLong(), depacketizer.trailerBusPackets)
+        assertEquals(0L, depacketizer.pcmHeadersStripped)
+        assertTrue("第 8 路 8 包" in depacketizer.streams, depacketizer.streams)
+        assertTrue("第 0 路 4 包" in depacketizer.streams, depacketizer.streams)
+        assertEquals(1, recorder.notes.count { "末尾 4 字节是这一路的路号" in it }, "规则只提示一次")
+        assertEquals(2, recorder.notes.count { it.startsWith("出现一路：") }, recorder.notes.toString())
+        assertTrue(recorder.notes.any { "出现一路：第 8 路（包尾路号 8；SSRC $plain，SSRC 里是第 3 路）" in it }, recorder.notes.toString())
+        assertTrue(recorder.notes.none { "SSRC 的路号变了" in it }, "低 12 位没变")
+    }
+
+    /** 包尾路号相同、SSRC 的低 12 位变了：还是同一路（一个播放器、序号接着算），提示一次。 */
+    @Test
+    fun sameTrailerBusWithAnotherSsrcIsTheSameLane() {
+        val ssrcs = List(4) { 0x0001_03EBL } + listOf(0x0010_0408L, 0x0010_0408L, 0x0001_03EBL, 0x0010_0408L)
+        var bytes = ByteArray(0)
+        ssrcs.forEachIndexed { i, ssrc -> bytes += AudioSynthetic.frame(FrameKind.LENGTH32, AudioSynthetic.rtp(100 + i, markedPcm(i, 8), ssrc = ssrc)) }
+        val recorder = Recorder()
+        val depacketizer = depacketizer(recorder)
+        depacketizer.feedInPieces(bytes)
+        assertNotNull(recorder.framing, recorder.unknownReason)
+        assertEquals(List(ssrcs.size) { 1008L }, recorder.lanes)
+        assertEquals(0, depacketizer.sequenceGaps)
+        assertEquals(1, recorder.notes.count { "第 8 路里 SSRC 的路号变了：第 3 路 → 第 32 路" in it }, recorder.notes.toString())
+    }
+
+    /** 带包尾路号的包，头里声明的长度和实际对不上：按实际的放（头和包尾之间全是数据），提示一次。 */
+    @Test
+    fun trailerBusPacketIgnoresTheDeclaredLength() {
+        var bytes = ByteArray(0)
+        for (i in 0 until 6) {
+            val payload = markedPcm(i, 0).also { it[10] = 0; it[11] = 0x40 }
+            bytes += AudioSynthetic.frame(FrameKind.LENGTH32, AudioSynthetic.rtp(i, payload))
+        }
+        val recorder = Recorder()
+        val depacketizer = depacketizer(recorder)
+        depacketizer.feedInPieces(bytes)
+        assertNotNull(recorder.framing, recorder.unknownReason)
+        assertTrue(recorder.payloads.all { it.size == 1024 }, recorder.payloads.map { it.size }.toString())
+        assertEquals(1, recorder.notes.count { "头里声明 64 字节、实际数据 1024 字节" in it }, recorder.notes.toString())
+    }
+
     /** 头部每 500 包抽一包记下来；中途有包对不上规则时提示一次、原样放。 */
     @Test
     fun pcmHeaderIsSampledEveryFiveHundredPackets() {
@@ -503,10 +608,8 @@ class AudioDepacketizerTest {
         depacketizer.feedInPieces(bytes)
         assertEquals(AudioCodec.AAC, recorder.framing?.payloadCodec)
         assertEquals(6, depacketizer.aacHeadersStripped)
-        assertEquals(0, depacketizer.aacWithoutHeader)
         units.forEachIndexed { i, unit -> assertContentEquals(unit.copyOf(unit.size - 4), recorder.payloads[i], "第 $i 包去掉了头和包尾") }
         assertEquals(1, recorder.notes.count { "AAC 载荷前有 12 字节头" in it }, "规则只记一次")
-        assertEquals(1, recorder.notes.count { "AAC 包尾" in it && "多 4 字节" in it }, "尾巴只提示一次")
         assertTrue("AAC 载荷去掉 12 字节头" in depacketizer.conclusion)
     }
 
@@ -539,7 +642,6 @@ class AudioDepacketizerTest {
         assertEquals(AudioCodec.AAC, recorder.framing?.payloadCodec)
         units.forEachIndexed { i, expected -> assertContentEquals(expected, recorder.payloads[i]) }
         assertEquals(0, depacketizer.aacHeadersStripped)
-        assertEquals(5, depacketizer.aacWithoutHeader)
     }
 
     @Test

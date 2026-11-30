@@ -1149,6 +1149,7 @@ class WirelessController(
          */
         val audio: AudioOutput = AudioOutput(
             app, AUDIO_ID_BASE + id,
+            wireless = true,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
             tellPhone = { change -> runner.submit { bridge.sendAudioFocus(change) } },
             onChannelSuspect = { consecutive -> onAudioChannelSuspect(this, consecutive) },
@@ -1329,6 +1330,9 @@ class WirelessController(
             current.sink.target = it
             mutableDecoder.value = it
         }
+        // 有视频流了：让音频改用薄缓冲。视频解码到上屏只要 13ms，音频厚缓冲却要 1000ms，
+        // 差一秒就是音画不同步（实测安卓 9 车机播视频时很明显）。
+        current.audio.onVideoActive(true)
         decoder.prepare(video.width, video.height, video.fps)
     }
 
