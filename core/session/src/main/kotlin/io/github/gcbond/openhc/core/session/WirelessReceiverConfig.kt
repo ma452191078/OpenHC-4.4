@@ -46,6 +46,8 @@ class WirelessReceiverConfig(
     val timeouts: WirelessTimeouts = WirelessTimeouts(),
     /** WiFi 阶段是否声明扬声器，规则与有线的 [ReceiverConfig.audio] 相同；null（默认）不声明。 */
     val audio: AudioSettings? = null,
+    /** WiFi 阶段是否声明麦克风（车机麦克风交给手机），规则与有线的 [ReceiverConfig.mic] 相同；null（默认）不声明。 */
+    val mic: MicSettings? = null,
     /** 车机品牌图标的原始 PNG 字节（dataType 502），规则与有线的 [ReceiverConfig.brandIcon] 相同。 */
     val brandIcon: ByteArray? = null,
 ) {
@@ -87,6 +89,7 @@ class WirelessReceiverConfig(
         keyInput = keyInput,
         mediaKeyInput = mediaKeyInput,
         audio = audio,
+        mic = mic,
         brandIcon = brandIcon,
     )
 
