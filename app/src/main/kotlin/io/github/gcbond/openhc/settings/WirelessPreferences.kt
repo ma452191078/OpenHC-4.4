@@ -38,6 +38,15 @@ class WirelessPreferences(context: Context) {
     /** 下一次无线连接真的走 WiFi 直连：选了直连，而且系统支持（[wifiDirectSupported]）。 */
     val usesWifiDirect: Boolean get() = wifiDirect && wifiDirectSupported
 
+    /**
+     * 无线视频码率自适应档位（0 = 最高 [io.github.gcbond.openhc.wireless.WirelessController] 里的
+     * `WIRELESS_MAX_BITRATE`，越大越低）：一次连接里视频频繁短暂停（带宽撑不住）时降一档，连续两次顺畅的连接
+     * 升回一档。跨连接记忆（协议里码率声明后连接中改不了）。
+     */
+    var videoBitrateStep: Int
+        get() = prefs.getInt(KEY_VIDEO_BITRATE_STEP, 0).coerceIn(0, 3)
+        set(value) = prefs.edit { putInt(KEY_VIDEO_BITRATE_STEP, value.coerceIn(0, 3)) }
+
     /** 用无线连成功过（投屏开始过）的手机的蓝牙地址（大写），最近连成功的在最后。「自动连接手机」只拨这些手机。 */
     val knownPhoneList: List<String>
         get() = prefs.getString(KEY_KNOWN_PHONES, null)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() } ?: emptyList()
@@ -119,6 +128,7 @@ class WirelessPreferences(context: Context) {
         private const val FILE = "openhc-wireless"
         private const val KEY_WIRED_ONLY = "wired_only"
         private const val KEY_WIFI_DIRECT = "wifi_direct"
+        private const val KEY_VIDEO_BITRATE_STEP = "video_bitrate_step"
         private const val KEY_CONNECT_ON_BLUETOOTH = "connect_on_bluetooth"
         private const val KEY_KNOWN_PHONES = "known_phones"
 

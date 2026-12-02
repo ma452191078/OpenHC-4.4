@@ -160,6 +160,7 @@ internal class AudioOutput(
                 if (event.unknownUsage) Log.w(TAG, "[$attemptId] SSRC ${event.ssrc} 带的用途 ${event.usage} 不认识，按媒体放")
             is AudioEvent.CodecVerdict -> onVerdict(event)
             is AudioEvent.SetupUnanswered -> onChannelSuspect(event.consecutive)
+            is AudioEvent.TransportFallback -> onTransportFallback(event)
             is AudioEvent.Ended -> {
                 stopSession(event.stream.dataSessionId, "数据会话结束（${event.reason.label}）")
                 // 手机拆掉数据会话就是不放了：焦点一并放掉（通话中的通话焦点除外），它重新出声时会再要；被新的替换时不放。
@@ -331,6 +332,17 @@ internal class AudioOutput(
             else -> "记下：这台手机能用 PCM"
         }
         Log.i(TAG, "[$attemptId] $phone：${event.verdict.label}；$outcome")
+    }
+
+    /**
+     * 手机不认 TCP 方式的数据会话：这次连接已改用 UDP。认得出手机时持久记下编号，
+     * 下次连接 [io.github.gcbond.openhc.core.session.AudioSettings.udpPhones] 带上、直接用 UDP，
+     * 省掉每轮重连重试 TCP 的白等（实测一台半死的手机连续 6 轮、每轮十几秒）。
+     */
+    private fun onTransportFallback(event: AudioEvent.TransportFallback) {
+        val phone = event.phone ?: return
+        prefs.recordUdpPhone(phone.key)
+        Log.i(TAG, "[$attemptId] 记下 ${phone.name ?: phone.key} 要用 UDP（${event.reason}），下次连接的数据会话直接用 UDP")
     }
 
     /**

@@ -25,6 +25,7 @@ import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.audio.MicPermission
+import io.github.gcbond.openhc.core.dmsdp.audio.AudioCodec
 import io.github.gcbond.openhc.connection.BluetoothAddressPolicy
 import io.github.gcbond.openhc.connection.DisplayPlan
 import io.github.gcbond.openhc.connection.UsbAutoConnect
@@ -818,6 +819,21 @@ internal class AudioSection(
                 delays.indexOf(prefs.delayMillis),
                 context.getString(R.string.settings_audio_delay_hint),
             ) { index -> prefs.delayMillis = delays[index] },
+        )
+
+        // 音频编码：PCM 带宽大（下行约 1.5 Mbps）、延迟低；AAC 省带宽（约 0.25 Mbps），热点拥塞断连时改它，
+        // 但这台车机的解码器解不了部分手机的 AAC 流（选 AAC 后全程静音就切回 PCM）。下次连接生效。
+        val codecs = listOf(AudioCodec.PCM, AudioCodec.AAC)
+        group.addRowView(
+            choiceRow(
+                context,
+                context.getString(R.string.settings_audio_codec),
+                codecs.map { codec ->
+                    context.getString(if (codec == AudioCodec.PCM) R.string.settings_audio_codec_pcm else R.string.settings_audio_codec_aac)
+                },
+                codecs.indexOf(prefs.codec),
+                context.getString(R.string.settings_audio_codec_hint),
+            ) { index -> prefs.codec = codecs[index] },
         )
 
         // 导航、媒体两路：选声道 + 试听。

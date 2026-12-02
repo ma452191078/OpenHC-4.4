@@ -104,6 +104,27 @@ class AudioPreferences(context: Context) {
         prefs.edit { putString(KEY_PCM_BOOK, book.encode()) }
     }
 
+    /**
+     * 记着「TCP 方式的 SETUP 无应答」的手机（编号）。这台手机（HiCar 服务半死的那种）每次连接都重新发现一遍的话，
+     * 每轮重连都要白等一次 SETUP 超时（实测一台手机连续 6 次循环、每次十几秒），持久记下来后下次连接直接 UDP。
+     * 名单有上限（[MAX_UDP_PHONES]），超了挤掉最早记的。
+     */
+    fun udpPhoneKeys(): Set<String> = synchronized(LOCK) {
+        val stored = prefs.getStringSet(KEY_UDP_BOOK, emptySet()) ?: emptySet()
+        stored.sorted().take(MAX_UDP_PHONES).toSet()
+    }
+
+    /** 记一台要用 UDP 的手机（协议线程上调用，收到 [io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent.TransportFallback] 时）。 */
+    fun recordUdpPhone(key: String) = synchronized(LOCK) {
+        if (key.isEmpty()) return
+        val stored = (prefs.getStringSet(KEY_UDP_BOOK, emptySet()) ?: emptySet()).toMutableSet()
+        if (stored.add(key) && stored.size > MAX_UDP_PHONES) {
+            // 超上限挤掉最早写进去的：StringSet 无顺序，按字典序挤掉一个（名单本来就极少满）。
+            stored.remove(stored.min())
+        }
+        prefs.edit { putStringSet(KEY_UDP_BOOK, stored) }
+    }
+
     /** 下一次连接的音频设置；关掉声音时为 null（不声明扬声器，声音留在手机上）。 */
     fun toSettings(): AudioSettings? = if (enabled) {
         AudioSettings(
@@ -114,6 +135,8 @@ class AudioPreferences(context: Context) {
             // error 16388、全程静音）。这里不再按手机自动退回 AAC，一律按用户选的编码声明（默认 PCM），
             // 免得一次「没开数据会话」的偶发判定把手机永久切成 AAC 后再也出不了声；记录仍留给设置页看。
             aacPhones = emptySet(),
+            // TCP SETUP 无应答过的手机直接用 UDP（收到 TransportFallback 事件时记下）。
+            udpPhones = udpPhoneKeys(),
         )
     } else {
         null
@@ -147,6 +170,10 @@ class AudioPreferences(context: Context) {
         private const val KEY_MIC_PROFILE = "debug_mic_profile"
         private const val KEY_MIC_ASKED = "mic_permission_asked"
         private const val KEY_PCM_BOOK = "pcm_fallback_v1"
+        private const val KEY_UDP_BOOK = "udp_phones_v1"
+
+        /** UDP 名单上限：正常用户最多几台常用手机。 */
+        private const val MAX_UDP_PHONES = 16
         private const val VALUE_PCM = "pcm"
         private const val VALUE_AAC = "aac"
         private const val VALUE_TCP = "tcp"

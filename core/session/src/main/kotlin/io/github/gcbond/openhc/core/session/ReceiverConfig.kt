@@ -123,7 +123,7 @@ class ReceiverConfig(
             gop = display.gop,
             bitrate = display.bitrate,
         ),
-        speaker = audio?.let { DmsdpConfig.Speaker(it.transport, it.codec, it.multiBus, it.aacPhones) },
+        speaker = audio?.let { DmsdpConfig.Speaker(it.transport, it.codec, it.multiBus, it.aacPhones, it.udpPhones) },
         mic = mic?.let { DmsdpConfig.Mic(it.profile) },
         phoneVersion = phoneVersion,
         brandIcon = brandIcon,
@@ -195,11 +195,16 @@ class AudioSettings(
     val codec: AudioCodec = AudioCodec.AAC,
     val multiBus: Boolean = true,
     aacPhones: Set<String> = emptySet(),
+    udpPhones: Set<String> = emptySet(),
 ) {
     val aacPhones: Set<String> = aacPhones.toSet()
 
+    /** 记着要用 UDP 的手机编号（上次 TCP SETUP 无应答的）；这次连接的数据会话直接用 UDP，省一次白等。 */
+    val udpPhones: Set<String> = udpPhones.toSet()
+
     override fun toString() = "AudioSettings(${transport.label}, ${codec.label}, 多声道分流${if (multiBus) "开" else "关"}" +
-        (if (aacPhones.isEmpty()) "" else "，${aacPhones.size} 台手机退回 AAC") + ")"
+        (if (aacPhones.isEmpty()) "" else "，${aacPhones.size} 台手机退回 AAC") +
+        (if (udpPhones.isEmpty()) "" else "，${udpPhones.size} 台手机用 UDP") + ")"
 }
 
 /**

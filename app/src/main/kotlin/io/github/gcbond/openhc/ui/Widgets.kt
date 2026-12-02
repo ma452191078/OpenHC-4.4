@@ -342,7 +342,22 @@ internal fun choiceRow(
             val verticalPad = context.selectorVerticalPad()
             setPadding(0, verticalPad, 0, verticalPad)
             isClickable = true
-            setOnClickListener { onSelect(index) }
+            setOnClickListener {
+                onSelect(index)
+                // 点选后原地刷新高亮：写完偏好但界面不动，看起来像没点上，要切走再回来才能看到。
+                for (i in 0 until segments.childCount) {
+                    val child = segments.getChildAt(i) as TextView
+                    if (i == index) {
+                        child.setTextColor(Palette.AccInk)
+                        child.setTypeface(child.typeface, Typeface.BOLD)
+                        child.background = solidRound(Palette.Accent, context.dp(7f).toFloat())
+                    } else {
+                        child.setTextColor(Palette.Muted)
+                        child.setTypeface(child.typeface, Typeface.NORMAL)
+                        child.background = null
+                    }
+                }
+            }
         }
         if (index == selected) {
             segment.setTextColor(Palette.AccInk)

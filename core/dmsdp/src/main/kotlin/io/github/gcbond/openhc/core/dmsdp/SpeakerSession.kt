@@ -512,13 +512,17 @@ internal class SpeakerSession(
             udpFallback = true
             emit(AudioEvent.TransportFallback(peer, AudioEvent.TransportFallback.NO_ANSWER))
         } else if (tcpAsked && nowMillis != null && stream.acceptedAtMillis >= 0 &&
-            nowMillis - stream.acceptedAtMillis >= ACCEPTED_NO_CONNECT_MILLIS
+            (reason == AudioEndReason.PEER_TEARDOWN || nowMillis - stream.acceptedAtMillis >= ACCEPTED_NO_CONNECT_MILLIS)
         ) {
-            // 用 200 应答了，却过了好几秒都不连数据端口：有的手机这样表示不认 TCP。同一次连接里出现两次才改。
+            // 用 200 应答了，却没连数据端口就结束：拖着不连（满 [ACCEPTED_NO_CONNECT_MILLIS]）或手机自己几秒就
+            // 把会话拆了（实测一台手机 10 个会话都这样，判据只看拖满 5 秒、一次都没触发）都算不认 TCP 的证据。
+            // 同一次连接里出现两次才改。
             answeredNoConnect++
+            val tornByPhone = reason == AudioEndReason.PEER_TEARDOWN
             note(
                 stream.info,
                 "手机应答了 SETUP，但 ${(nowMillis - stream.acceptedAtMillis) / 1000} 秒都没连数据端口" +
+                    (if (tornByPhone) "，就自己拆了会话" else "") +
                     "（这次连接第 $answeredNoConnect 次）",
             )
             if (answeredNoConnect >= ACCEPTED_NO_CONNECT_SESSIONS) {

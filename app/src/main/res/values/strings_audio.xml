@@ -22,6 +22,7 @@
     <string name="settings_audio_debug_title">调试开关（实验用）</string>
     <string name="settings_audio_debug_hint">仅用于真机对比声音的编码、传输和分路，平时保持默认（PCM、TCP、多声道分流开）。</string>
     <string name="settings_audio_codec">音频编码</string>
+    <string name="settings_audio_codec_hint">默认 PCM，占带宽多（下行约 1.5 Mbps）；热点不稳、画面断连时改 AAC（约 0.25 Mbps）。注意这台车机解不了部分手机的 AAC（改后全程静音就切回 PCM）。下次连接生效。</string>
     <string name="settings_audio_codec_pcm">PCM（不压缩，默认：延迟更低；不出声时自动改用 AAC 并记录）</string>
     <string name="settings_audio_codec_aac">AAC（压缩：所有手机都用 AAC）</string>
     <string name="settings_audio_fallback_title">已自动改用 AAC 的手机</string>

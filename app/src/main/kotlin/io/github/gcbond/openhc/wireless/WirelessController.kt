@@ -210,6 +210,15 @@ class WirelessController(
     private var lastStallRetryAt = 0L
 
     /**
+     * 这次连接里视频短暂停（停住等恢复，见 videoStallWatch）的次数。一次连接攒够 [STALL_DOWN_THRESHOLD]
+     * 次（热点带宽明显撑不住）收尾时把码率降一档；全程没有短暂停的连接连续 [GOOD_STREAK_UP] 次、升回一档。
+     */
+    private var stallBurstCount = 0
+
+    /** 连续「全程没有短暂停」的连接次数（升码率档用）。 */
+    private var goodStreak = 0
+
+    /**
      * 手机把投屏切到了后台（点了 HiCar 里的车辆品牌图标等）：这时手机本来就不发画面，
      * 不能当成掉流去提示和重连；手机恢复投屏（203）后再照常看。
      */
@@ -232,6 +241,68 @@ class WirelessController(
 
     /** 掉流重连前的等待（让上一次连接收尾完）。 */
     private val STALL_RETRY_DELAY_MS = 3_000L
+
+    /**
+     * 音频不通（连续 SETUP 无应答）重连的间隔，按连击取档（1→5s、2→15s、3→40s、更多→80s 封顶）。
+     * 手机侧服务半死时重连多半没用，每几秒断一次地循环只会让车主看到反复断连（实测一台手机连了 6 轮）。
+     * 投屏重新开始时清零（见 VideoStarted）。
+     */
+    private val AUDIO_DEAD_RETRY_DELAYS = longArrayOf(5_000L, 15_000L, 40_000L, 80_000L)
+
+    /** 音频不通连续重连的次数（按上面的档位取间隔）。 */
+    private var audioDeadStreak = 0
+
+    /** 无线视频码率档位（0 = 最高，越大越低），见 [evaluateBitrateStep]。
+     *  最高档 5M（原 6M）：2.4GHz 热点满 6M 时仍会间歇断流（实测 6M 下 8 分钟就断流一次，降 4.5M 后稳定），
+     *  留点余量直接把初始档定在 5M。 */
+    private val BITRATE_STEPS = intArrayOf(5_000_000, 4_500_000, 3_000_000, 2_000_000)
+
+    /** 这次连接里短暂停攒够这么多，收尾时把码率降一档（热点带宽撑不住的信号；实测一次连接 220 次的那种）。 */
+    private val STALL_DOWN_THRESHOLD = 15
+
+    /** 连续多少次「全程没有短暂停」的连接，把码率升回一档（要连续才升，免得来回震荡）。 */
+    private val GOOD_STREAK_UP = 2
+
+    /**
+     * 一次投屏过的连接收尾时评估码率档位：频繁短暂停 → 降一档（下次连接声明更低，热点压力小、画面更稳）；
+     * 全程没有短暂停 → 连续 [GOOD_STREAK_UP] 次升回一档（画质优先，但升要慢）。只对无线连接生效。
+     */
+    private fun evaluateBitrateStep(current: Attempt) {
+        if (!current.projected) return
+        val prefs = wirelessPrefs
+        val step = prefs.videoBitrateStep
+        when {
+            // 真断流重连（画面停 10 秒）是比频繁短暂停更强的降档信号：这次连接虽然结束前短暂停不一定攒够阈值，
+            // 但链路已经撑不住码率了，重连后直接用更低的一档。
+            current.stopReason == StopReason.VIDEO_STALL ->
+                if (step < BITRATE_STEPS.size - 1) {
+                    prefs.videoBitrateStep = step + 1
+                    Log.i(TAG, "视频断流触发重连：码率降一档，重连后声明 ${VideoClarity.describe(BITRATE_STEPS[step + 1])}")
+                } else {
+                    Log.i(TAG, "视频断流触发重连，码率已在最低档（${BITRATE_STEPS.last()} bit/s），不再降")
+                }
+            stallBurstCount >= STALL_DOWN_THRESHOLD ->
+                if (step < BITRATE_STEPS.size - 1) {
+                    prefs.videoBitrateStep = step + 1
+                    Log.i(
+                        TAG,
+                        "这次连接视频短暂停 $stallBurstCount 次（≥$STALL_DOWN_THRESHOLD），热点带宽撑不住：" +
+                            "码率降一档，下次连接声明 ${VideoClarity.describe(BITRATE_STEPS[step + 1])}",
+                    )
+                } else {
+                    Log.i(TAG, "这次连接视频短暂停 $stallBurstCount 次，码率已在最低档（${BITRATE_STEPS.last()} bit/s），不再降")
+                }
+            stallBurstCount == 0 -> {
+                goodStreak++
+                if (goodStreak >= GOOD_STREAK_UP && step > 0) {
+                    prefs.videoBitrateStep = step - 1
+                    goodStreak = 0
+                    Log.i(TAG, "连续 $GOOD_STREAK_UP 次连接没有短暂停，码率升回一档，下次连接声明 ${VideoClarity.describe(BITRATE_STEPS[step - 1])}")
+                }
+            }
+            else -> goodStreak = 0
+        }
+    }
 
     /**
      * 连续多少个音频数据会话手机都没应答 SETUP 就判音频通道死了（手机侧建发送端失败的已知表现，一轮约 8 秒，
@@ -262,7 +333,8 @@ class WirelessController(
                 val age = now - last
                 if (age >= STALL_HINT_MS && !stallAnnounced) {
                     stallAnnounced = true
-                    Log.i(TAG, "视频中断 ${age} 毫秒（手机没再发画面），停在最后一帧等恢复")
+                    stallBurstCount++
+                    Log.i(TAG, "视频中断 ${age} 毫秒（手机没再发画面），停在最后一帧等恢复（这次连接第 $stallBurstCount 次）")
                     apply(WirelessSignal.VideoStalled(true))
                 }
                 if (age >= STALL_RETRY_MS) {
@@ -731,12 +803,15 @@ class WirelessController(
                 // 这里也显式声明上限，否则钳制不会生效。有线不受影响。
                 display = display.withClarity(clarity).let {
                     val declared = it.bitrate
-                    val target = minOf(declared ?: WIRELESS_MAX_BITRATE, WIRELESS_MAX_BITRATE)
-                    if (declared == null || declared > WIRELESS_MAX_BITRATE) {
+                    // 码率上限 = 6M 基准按自适应档位下调（见 [evaluateBitrateStep]：频繁短暂停的连接降档，
+                    // 连续顺畅的连接升档）。热门点带宽紧的设备会停在自己合适的档位上。
+                    val cap = BITRATE_STEPS[wirelessPrefs.videoBitrateStep]
+                    val target = minOf(declared ?: cap, cap)
+                    if (declared == null || declared > cap) {
                         Log.i(
                             TAG,
                             "无线连接码率从 ${declared?.let { VideoClarity.describe(it) } ?: "不声明"} " +
-                                "钳到 $WIRELESS_MAX_BITRATE（2.4GHz 热点撑不住更高）",
+                                "钳到 $cap（2.4GHz 热点撑不住更高；自适应档位 ${wirelessPrefs.videoBitrateStep + 1}/${BITRATE_STEPS.size}）",
                         )
                     }
                     DisplaySettings(
@@ -768,6 +843,7 @@ class WirelessController(
         )
         attempt = current
         displayPaused = false
+        stallBurstCount = 0
         if (reconnect != null) triggers.commitDial(reconnect.address, SystemClock.elapsedRealtime())
         inputTarget = current
         Log.i(
@@ -1290,6 +1366,8 @@ class WirelessController(
             // 投屏开始了才算连成功：记下这台手机，之后「自动连接手机」就会拨它。
             is SessionEvent.VideoStarted -> {
                 current.projected = true
+                // 投屏开始 = 音频通道也通了：清掉「音频不通」的连击，重连间隔回到第一档。
+                audioDeadStreak = 0
                 current.phoneAddress?.let { address ->
                     if (wirelessPrefs.rememberPhone(address, phoneName(address))) {
                         Log.i(TAG, "记下连成功的手机（${MacText.mask(address)}），之后会自动连它")
@@ -1443,6 +1521,7 @@ class WirelessController(
     /** 一次连接收尾之后：回到空闲（更新空闲说明、退出前台）。 */
     private fun afterAttempt(current: Attempt) {
         handler.removeCallbacks(videoStallWatch)
+        evaluateBitrateStep(current)
         // 扫码等待被「手机蓝牙连上了」顶掉：收尾完接着主动回连，不回到首页等用户再点。
         val pending = pendingAfterWait
         if (pending != null) {
@@ -1455,11 +1534,20 @@ class WirelessController(
         if (current.stopReason == StopReason.VIDEO_STALL || current.stopReason == StopReason.AUDIO_DEAD) {
             val address = current.phoneAddress
             if (address != null) {
-                val why = if (current.stopReason == StopReason.VIDEO_STALL) "视频中断后重连" else "音频不通后重连"
+                var delay = STALL_RETRY_DELAY_MS
+                val why: String
+                if (current.stopReason == StopReason.VIDEO_STALL) {
+                    why = "视频中断后重连"
+                } else {
+                    // 音频不通的手机多半是 HiCar 服务半死（重连也未必好）：连击越多等越久，别每几秒就断一次地耗着。
+                    audioDeadStreak++
+                    delay = AUDIO_DEAD_RETRY_DELAYS[minOf(audioDeadStreak, AUDIO_DEAD_RETRY_DELAYS.size) - 1]
+                    why = "音频不通后重连（连续第 $audioDeadStreak 次，等 ${(delay / 1000).coerceAtLeast(1)} 秒）"
+                }
                 Log.i(TAG, "$why：${MacText.mask(address)}")
                 handler.postDelayed({
                     if (attempt == null) reconnectPhone(address, why)
-                }, STALL_RETRY_DELAY_MS)
+                }, delay)
             }
         }
         // 热点跟着连接走：连接结束就关、复查车机 WiFi（见 [syncHotspotStandby]）。不再自动回到等待。
@@ -1514,16 +1602,20 @@ class WirelessController(
         return projection.reason == HiSightEndReason.PEER_TEARDOWN
     }
 
-    /** 自动回连没连上：已配对留在等待页，未配对才回到二维码；起不来再排静默重试。 */
+    /** 自动回连没连上：已配对留在等待页，未配对才回到二维码；起不来再排静默重试（这次失败翻倍间隔）。 */
     private fun beginWaitingAfterSilent() {
         if (attempt != null || userStopped) return
         if (!uiVisible()) {
+            silentRetryDelayMs = (silentRetryDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
             scheduleSilentRetry()
             return
         }
         Log.i(TAG, "自动回连没连上手机，显示二维码等待扫码")
         begin(Kind.MANUAL)
-        if (attempt == null) scheduleSilentRetry()
+        if (attempt == null) {
+            silentRetryDelayMs = (silentRetryDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
+            scheduleSilentRetry()
+        }
     }
 
     /**
@@ -1660,8 +1752,10 @@ class WirelessController(
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */
         const val RECONNECT_COOLDOWN_MS = 60_000L
 
-        /** 自动回连没连上手机后，静默重试的起始间隔；拨不出去时翻倍，最长 [SILENT_RETRY_MAX_MS]。 */
-        const val SILENT_RETRY_MIN_MS = 10_000L
+        /** 自动回连没连上手机后，静默重试的起始间隔；失败时翻倍（见 beginWaitingAfterSilent），最长 [SILENT_RETRY_MAX_MS]。
+         *  起始从 10 秒缩短到 4 秒：蓝牙 SDP 拨不通多是手机端 HiCar 服务还没就绪，几秒后往往就绪了（实测一台手机
+         *  连续失败 40~60 轮、每轮白等 10 秒以上才回连上）。 */
+        const val SILENT_RETRY_MIN_MS = 4_000L
         const val SILENT_RETRY_MAX_MS = 60_000L
 
         /** 车机主动回连时界面不在前台：带到前台后等这么久再拨（界面一般 1 秒内出来；出不来也照拨）。 */
@@ -1685,9 +1779,10 @@ class WirelessController(
 
         /**
          * 无线连接向手机声明的码率上限（bit/s）：2.4GHz 热点的实际吞吐撑不住「高/最高」的 12/15 Mbps，
-         * 突发帧在链路和解码入口排队，上屏延迟 200-400ms。钳到这里换来滑动跟手。
+         * 突发帧在链路和解码入口排队，上屏延迟 200-400ms。钳到最高档换滑动跟手。
+         * 自适应后实际钳制值按 [BITRATE_STEPS] 的档位取（最高档 5M）。
          */
-        const val WIRELESS_MAX_BITRATE = 6_000_000
+        const val WIRELESS_MAX_BITRATE = 5_000_000
 
         const val FOREGROUND_FAILED = "前台服务启动失败"
 
