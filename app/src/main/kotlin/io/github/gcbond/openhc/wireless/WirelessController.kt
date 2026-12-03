@@ -306,9 +306,10 @@ class WirelessController(
 
     /**
      * 连续多少个音频数据会话手机都没应答 SETUP 就判音频通道死了（手机侧建发送端失败的已知表现，一轮约 8 秒，
-     * 5 次约 40 秒）：结束本次连接、自动重连，重连后多半恢复。连线一直没声音比断开重连一次体验好。
+     * 3 次约 25～40 秒）：结束本次连接、自动重连，重连后多半恢复。连线一直没声音比断开重连一次体验好；
+     * SETUP 正常应答在 100ms 内，连续无应答是明确的病态，不必等满 5 次才逃出静音（实测日志 5 次要熬 70～90 秒）。
      */
-    private val AUDIO_DEAD_THRESHOLD = 5
+    private val AUDIO_DEAD_THRESHOLD = 3
 
     /** 投屏中定时看有没有视频数据；手机停发时先提示、再自动重连一次。 */
     private val videoStallWatch = object : Runnable {
