@@ -17,7 +17,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.settings.AppSettings
 
@@ -111,10 +110,15 @@ internal class SettingsScreen(
         val wide = resources.displayMetrics.widthPixels - paddingStart - paddingEnd >= context.dp(720f)
         if (wide) {
             body.orientation = HORIZONTAL
+            // 左导航包进 ScrollView：低高度屏幕上菜单项放不下时可以滚动（高屏时滚动条不出现，foot 仍钉在底部）。
+            val items = LinearLayout(context).apply { orientation = VERTICAL }
+            addNavItems(items)
+            val navScroll = ScrollView(context).apply {
+                isVerticalScrollBarEnabled = false
+                addView(items, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            }
             val nav = LinearLayout(context).apply { orientation = VERTICAL }
-            addNavItems(nav)
-            nav.addView(View(context), LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-            nav.addView(navFoot(), LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            nav.addView(navScroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
             body.addView(nav, LayoutParams(context.dp(216f), LayoutParams.MATCH_PARENT))
             body.addView(View(context), LayoutParams(context.dp(20f), LayoutParams.MATCH_PARENT))
             body.addView(scroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
@@ -269,17 +273,6 @@ internal class SettingsScreen(
             }
         }
     }
-
-    /** nav-foot：等宽 dim，版本 + GPL-3.0 + 不连任何服务器。 */
-    private fun navFoot(): TextView =
-        TextView(context).apply {
-            text = context.getString(R.string.home2_footer_version, BuildConfig.VERSION_NAME) +
-                "\n" + context.getString(R.string.settings_nav_foot)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            setTextColor(Palette.Dim)
-            typeface = Typeface.MONOSPACE
-            setPadding(context.dp(12f), context.dp(12f), context.dp(12f), 0)
-        }
 
     /** 窄屏左右 16dp，宽屏 48dp（对应原版的 PageSide）。 */
     private fun sidePadding(): Int =
