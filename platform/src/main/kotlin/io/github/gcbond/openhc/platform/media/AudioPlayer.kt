@@ -111,6 +111,19 @@ class AudioPlayer(
         class Failed(val detail: String, val fatal: Boolean) : Event() {
             override fun toString() = (if (fatal) "播放失败，之后不再出声：" else "播放出错：") + detail
         }
+
+        /**
+         * 一段写进音轨的 PCM 的幅度统计（约每 100ms 一条，量的是补偿增益**之前**的数据）。
+         * [amplitude] 是线性 RMS、[peak] 是线性峰值（1.0 = 满幅 32767），[millis] 是这段的时长。
+         */
+        class Rms(val millis: Long, val amplitude: Float, val peak: Float) : Event() {
+            override fun toString(): String {
+                val floor = 1e-6
+                val rmsDb = 20.0 * kotlin.math.log10(amplitude.coerceAtLeast(floor.toFloat()).toDouble())
+                val peakDb = 20.0 * kotlin.math.log10(peak.coerceAtLeast(floor.toFloat()).toDouble())
+                return "幅度统计：${millis}ms RMS %.1f dBFS 峰值 %.1f dBFS".format(rmsDb, peakDb)
+            }
+        }
     }
 
     fun interface Listener {
@@ -136,6 +149,13 @@ class AudioPlayer(
     @Volatile
     private var requestedVolume = 1f
 
+    /**
+     * 数据域的补偿增益（1 = 原样）：共存模式下把手机系统压低过的音乐按实测比例提回去。任意线程调用；
+     * 播放线程在写每块数据时逐采样乘上去（带限幅，防过渡期过冲削波）。与音轨音量（[setVolume]）相乘叠加。
+     */
+    @Volatile
+    private var compensation = 1f
+
     // ---------------- 以下只在播放线程上访问 ----------------
     private var track: AudioTrack? = null
     private var trackRate = 0
@@ -149,6 +169,7 @@ class AudioPlayer(
     private var decoderErrors = 0
     private var presentationUs = 0L
     private var pcm = ByteArray(PCM_SCRATCH)
+    private var gainPcm = ByteArray(0)
     private val info = MediaCodec.BufferInfo()
     private var reportedDropped = 0L
     private var appliedVolume = 1f
@@ -158,6 +179,11 @@ class AudioPlayer(
     /** 送进解码器、解出来的帧数：差值就是还在解码器里的。 */
     private var decoderInFrames = 0L
     private var decoderOutFrames = 0L
+
+    /** 幅度统计的累计（播放线程）：平方和、帧数、峰值（16 位采样值）。 */
+    private var rmsSum = 0.0
+    private var rmsFrames = 0L
+    private var rmsPeak = 0
 
     /** 最近一次算出的延迟拆分（播放线程约每 250ms 更新一次）；还没开始放时为 null。 */
     @Volatile
@@ -212,6 +238,11 @@ class AudioPlayer(
      */
     fun setVolume(volume: Float) {
         requestedVolume = volume.coerceIn(0f, 1f)
+    }
+
+    /** 数据域的补偿增益（1 = 原样，> 1 时把被压低的数据按比例提回去）。任意线程调用，见 [compensation]。 */
+    fun setCompensation(gain: Float) {
+        compensation = gain.coerceIn(0f, 8f)
     }
 
     /**
@@ -352,6 +383,28 @@ class AudioPlayer(
     /** 写一段 16 位小端 PCM；没在放就先开始放（数据已经攒够了才会到这里）。 */
     private fun writePcm(data: ByteArray, offset: Int, length: Int) {
         val t = track ?: return
+        accumulateRms(data, offset, length)
+        val gain = compensation
+        if (gain != 1f && length > 0) {
+            // 逐采样乘补偿增益，限幅在满幅（过渡期过冲时削波而不是炸音量）。
+            if (gainPcm.size < length) gainPcm = ByteArray(length)
+            var i = 0
+            while (i + 1 < length) {
+                val lo = data[offset + i].toInt() and 0xFF
+                val hi = data[offset + i + 1].toInt()
+                val scaled = (((hi shl 8) or lo).toShort().toInt() * gain).toInt().coerceIn(-32768, 32767)
+                gainPcm[i] = scaled.toByte()
+                gainPcm[i + 1] = (scaled shr 8).toByte()
+                i += 2
+            }
+            writeIntoTrack(t, gainPcm, 0, length)
+        } else {
+            writeIntoTrack(t, data, offset, length)
+        }
+    }
+
+    /** 从 [writePcm] 拆出的落盘写循环（起播、统计都按写进音轨的数据算）。 */
+    private fun writeIntoTrack(t: AudioTrack, data: ByteArray, offset: Int, length: Int) {
         if (!playing) {
             t.play()
             playing = true
@@ -380,6 +433,29 @@ class AudioPlayer(
             done += n
         }
         framesWritten += done / trackFrameBytes
+    }
+
+    /** 累计写出的 PCM 幅度（16 位小端，量的是补偿增益之前的数据），约 250ms 发一条 [Event.Rms]。 */
+    private fun accumulateRms(data: ByteArray, offset: Int, length: Int) {
+        var i = offset
+        val end = offset + length
+        while (i + 1 < end) {
+            val lo = data[i].toInt() and 0xFF
+            val hi = data[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort().toInt()
+            rmsSum += (sample * sample).toDouble()
+            val abs = if (sample < 0) -sample else sample
+            if (abs > rmsPeak) rmsPeak = abs
+            i += 2
+        }
+        rmsFrames += length / trackFrameBytes
+        if (rmsFrames >= trackRate / 10L) {
+            val rms = kotlin.math.sqrt(rmsSum / (rmsFrames * trackChannels)).toFloat()
+            emit(Event.Rms(rmsFrames * 1000 / trackRate, (rms / 32767f), (rmsPeak / 32767f)))
+            rmsSum = 0.0
+            rmsFrames = 0
+            rmsPeak = 0
+        }
     }
 
     /** 调用方要的音量变了（或刚建好音轨，[force]）就设到音轨上。 */

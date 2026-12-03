@@ -97,6 +97,29 @@ internal class AudioOutput(
     private var closed = false
     private var muted = 0L
 
+    // ---------------- 共存模式的媒体补偿 ----------------
+    // 手机播报导航时，手机系统自己会把音乐 App 压低（标准焦点做法），HiCar 抓走发来的音乐数据已经是压低后的
+    // （实测鸿蒙压到 20%）。共存模式下我们不申请导航焦点，车机系统不压音轨，但数据里的压低补不回来——
+    // 在手机要导航焦点的窗口内按实测幅度比值把媒体数据增益回去（[AudioPlayer.setCompensation]，带限幅）。
+    // 只在 [lock] 里读写。
+
+    /** 手机在要导航焦点（共存模式开）：这期间手机的媒体数据是被压低的。 */
+    private var navWindowOpen = false
+    private var navWindowAt = 0L
+
+    /** 手机已放弃导航焦点（数据可能还在队列里压着一段压低的，等幅度真恢复才收窗）。 */
+    private var navAbandoned = false
+    private var navAbandonedAt = 0L
+
+    /** 窗口外的媒体幅度滚动基线（线性，1.0 = 满幅）；窗口开启时冻结成补偿的参照。 */
+    private var mediaBaselineEma = 0f
+
+    /** 这次窗口的基线（开窗时媒体还没被压低的幅度）。 */
+    private var navWindowBaseline = 0f
+
+    /** 当前补偿增益（1 = 不补）。 */
+    private var mediaCompensation = 1f
+
     /** 最近一次收到控制连接上的声音（[AudioStreamInfo.CONTROL_SESSION_ID] 开头的会话）的时刻。 */
     private var lastControlAudioAt = 0L
 
@@ -110,6 +133,11 @@ internal class AudioOutput(
         private var finished = false
 
         override fun onAudioPlayerEvent(event: AudioPlayer.Event) {
+            // 幅度统计每 250ms 一条，只交给补偿逻辑用，不走通用日志。
+            if (event is AudioPlayer.Event.Rms) {
+                onMediaRms(this, event)
+                return
+            }
             Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
             when (event) {
                 is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> sound(true)
@@ -299,6 +327,88 @@ internal class AudioOutput(
         streams.values.any { it.usage == AudioUsage.ASSISTANT }
     }
 
+    // ---------------- 共存补偿 ----------------
+
+    /**
+     * 媒体一路的幅度统计（播放器线程约每 100ms 一条）：窗口外滚动更新基线；窗口内按基线 / 实测幅度算补偿增益。
+     * 三段滞回控制：
+     * - 幅度掉到基线 70% 以下（确认被压低）：增益快速升，每窗最多 +[ATTACK_STEP]，约两窗（200ms）到位；
+     * - 70%～85% 之间（手机的淡入淡出、音乐的自然波动）：线性跟随基线/幅度，输出贴住基线；
+     * - 回到 85% 以上（压低结束）：立即降回 1。
+     * 增益跟着**实际数据**走：手机恢复音乐数据晚于它的「放弃焦点」消息时（队列里还压着一段压低数据），
+     * 窗口不提前收，等幅度真恢复才收，消除播报结尾的坑。过冲由写入时的限幅兜底。
+     */
+    private fun onMediaRms(stream: Stream, event: AudioPlayer.Event.Rms) {
+        synchronized(lock) {
+            if (closed || stream.usage != AudioUsage.MEDIA) return
+            val amp = event.amplitude
+            if (!navWindowOpen) {
+                mediaBaselineEma = if (mediaBaselineEma == 0f) amp else mediaBaselineEma * 0.7f + amp * 0.3f
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            // 超时兜底：手机丢了「放弃焦点」消息时窗口最多再多留 [NAV_CLOSE_MILLIS]，平时最长 [NAV_WINDOW_MAX_MILLIS]。
+            val deadline = if (navAbandoned) navAbandonedAt + NAV_CLOSE_MILLIS else navWindowAt + NAV_WINDOW_MAX_MILLIS
+            if (now > deadline) {
+                Log.i(TAG, "[$attemptId] 共存补偿：窗口超时关闭")
+                closeNavWindowLocked()
+                return
+            }
+            val baseline = navWindowBaseline
+            if (baseline < BASELINE_NOISE_FLOOR) return
+            val ratio = (baseline / amp.coerceAtLeast(1e-6f)).coerceIn(1f, COMPENSATION_MAX)
+            val next = when {
+                amp >= baseline * RECOVER_RATIO -> 1f
+                amp >= baseline * DUCK_RATIO -> ratio
+                ratio > mediaCompensation -> (mediaCompensation + ATTACK_STEP).coerceAtMost(ratio)
+                else -> ratio
+            }
+            if (kotlin.math.abs(next - mediaCompensation) > 0.3f) {
+                Log.i(
+                    TAG,
+                    "[$attemptId] 共存补偿：媒体幅度 %.1fdBFS（基线 %.1fdBFS），增益 %.2f → %.2f".format(
+                        20 * kotlin.math.log10(amp.coerceAtLeast(1e-6f).toDouble()),
+                        20 * kotlin.math.log10(baseline.toDouble()),
+                        mediaCompensation,
+                        next,
+                    ),
+                )
+            }
+            mediaCompensation = next
+            applyCompensationLocked()
+            // 手机已放弃导航焦点、数据也恢复了：收窗，基线恢复滚动更新。
+            if (navAbandoned && amp >= baseline * RECOVER_RATIO) closeNavWindowLocked()
+        }
+    }
+
+    /** 开补偿窗口：手机要导航焦点（共存模式）。基线取开窗前滚动的媒体幅度。 */
+    private fun openNavWindowLocked() {
+        navWindowOpen = true
+        navWindowAt = SystemClock.elapsedRealtime()
+        navAbandoned = false
+        navWindowBaseline = if (mediaBaselineEma > BASELINE_NOISE_FLOOR) mediaBaselineEma else 0f
+        mediaCompensation = 1f
+        applyCompensationLocked()
+        if (navWindowBaseline >= BASELINE_NOISE_FLOOR) {
+            Log.i(TAG, "[$attemptId] 共存补偿：开窗（媒体基线 %.1fdBFS）".format(20 * kotlin.math.log10(navWindowBaseline.toDouble())))
+        }
+    }
+
+    /** 关补偿窗口：数据已恢复（或超时兜底）。恢复原样。 */
+    private fun closeNavWindowLocked() {
+        navWindowOpen = false
+        navAbandoned = false
+        navWindowBaseline = 0f
+        mediaCompensation = 1f
+        applyCompensationLocked()
+    }
+
+    private fun applyCompensationLocked() {
+        for (stream in streams.values) {
+            if (stream.usage == AudioUsage.MEDIA) stream.player.setCompensation(mediaCompensation)
+        }
+    }
+
     /**
      * 手机的焦点消息交给焦点控制，带着手机要的焦点类型（不分流的手机播报导航时要的是「短暂、压低别人」，
      * 不能因此长期拿走车机收音机的焦点）。分流消息按它的用途。老式消息（type 1～5）：通话、铃声按各自的用途
@@ -316,16 +426,33 @@ internal class AudioOutput(
         when (message.action) {
             PhoneAudioFocus.Action.REQUEST ->
                 if (usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) {
-                    // 共存模式：不为导航申请焦点（手机要「短暂，压低别人」，申请会让系统压低媒体那一路）。
+                    // 共存模式：不为导航申请焦点（手机要「短暂，压低别人」，申请会让系统压低媒体那一路）；
+                    // 手机系统这时压低了它自己的音乐，开补偿窗口把媒体数据增益回去。
                     Log.i(TAG, "[$attemptId] 手机要导航焦点：共存模式下不申请，播报与音乐同音量混合")
+                    synchronized(lock) { openNavWindowLocked() }
                 } else {
                     controller.phoneRequested(usage, AudioFocusPolicy.Gain.ofPhoneFocusType(message.focusType))
                 }
-            PhoneAudioFocus.Action.ABANDON ->
+            PhoneAudioFocus.Action.ABANDON -> {
+                // 手机放弃了导航焦点：只标记，不立刻收窗——队列里可能还压着一段压低的数据，
+                // 等实测幅度真恢复（onMediaRms）才收，消除播报结尾的坑。
+                if (usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) synchronized(lock) {
+                    navAbandoned = true
+                    navAbandonedAt = SystemClock.elapsedRealtime()
+                }
                 if (message.split || usage != AudioUsage.MEDIA || route == null || route == AudioRoute.MEDIA) {
                     controller.phoneAbandoned(usage)
                 }
-            PhoneAudioFocus.Action.ABANDON_ALL -> controller.phoneAbandonedAll()
+            }
+            PhoneAudioFocus.Action.ABANDON_ALL -> {
+                synchronized(lock) {
+                    if (navWindowOpen) {
+                        navAbandoned = true
+                        navAbandonedAt = SystemClock.elapsedRealtime()
+                    }
+                }
+                controller.phoneAbandonedAll()
+            }
             PhoneAudioFocus.Action.POLICY, PhoneAudioFocus.Action.OTHER -> Unit
         }
     }
@@ -387,6 +514,7 @@ internal class AudioOutput(
         }
         stream.player = AudioPlayer(format, stream, chosen, usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
+        if (usage == AudioUsage.MEDIA) stream.player.setCompensation(mediaCompensation)
         streams[key] = stream
         Log.i(
             TAG,
@@ -425,6 +553,27 @@ internal class AudioOutput(
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L
+
+        /** 共存补偿：实测手机把音乐压到 20%（约 -14dB），增益最多补到 5.5 倍留点余量。 */
+        private const val COMPENSATION_MAX = 5.5f
+
+        /** 共存补偿：媒体幅度掉到基线这个比例以下才算被压低（低于它才升增益）。 */
+        private const val DUCK_RATIO = 0.7f
+
+        /** 共存补偿：幅度回到基线这个比例以上就算压低结束，增益立即降回 1（防过冲）。 */
+        private const val RECOVER_RATIO = 0.85f
+
+        /** 共存补偿：基线低于这个幅度（约 -44dBFS，音乐几乎没声）不补，免得把底噪放大。 */
+        private const val BASELINE_NOISE_FLOOR = 0.006f
+
+        /** 共存补偿：压低中增益每窗最多升这么多（100ms 一窗，约两窗从 1 到 5）。 */
+        private const val ATTACK_STEP = 4f
+
+        /** 共存补偿：手机放弃导航焦点后最多再等这么久收尾（数据恢复即提前收）。 */
+        private const val NAV_CLOSE_MILLIS = 3_000L
+
+        /** 共存补偿：手机丢了「放弃焦点」消息时窗口最多留这么久。 */
+        private const val NAV_WINDOW_MAX_MILLIS = 30_000L
 
         fun encodingOf(codec: AudioCodec): AudioPlayer.Encoding =
             if (codec == AudioCodec.PCM) AudioPlayer.Encoding.PCM_16 else AudioPlayer.Encoding.AAC
