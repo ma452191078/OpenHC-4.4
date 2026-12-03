@@ -840,6 +840,16 @@ internal class AudioSection(
         addStreamRow(group, AudioUsage.NAVIGATION, R.string.settings_audio_navigation_stream, R.string.settings_audio_navigation_stream_hint)
         addStreamRow(group, AudioUsage.MEDIA, R.string.settings_audio_media_stream, R.string.settings_audio_media_stream_hint)
 
+        // 导航播报压低音乐：默认开（系统标准做法）；关掉后播报与音乐、视频同音量共存。
+        group.addRowView(
+            switchRow(
+                context,
+                context.getString(R.string.settings_audio_nav_duck),
+                prefs.navDuckMedia,
+                context.getString(R.string.settings_audio_nav_duck_hint),
+            ) { prefs.navDuckMedia = it },
+        )
+
         // 车机麦克风（打电话、语音助手）：开关 + 录音权限状态（4.4 安装时授予，恒显示已允许）。
         group.addRowView(
             switchRow(

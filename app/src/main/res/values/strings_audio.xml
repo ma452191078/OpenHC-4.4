@@ -10,6 +10,8 @@
     <string name="settings_audio_delay_hint">默认最低缓冲。声音早于画面时往上调，声音整体后移。下次连接生效。</string>
     <string name="settings_audio_navigation_stream">导航声道</string>
     <string name="settings_audio_navigation_stream_hint">默认「自动」。导航与音乐音量联动时，选车机导航声道号（同 DiPlay），点「试听」确认。</string>
+    <string name="settings_audio_nav_duck">导航播报压低音乐（默认开）</string>
+    <string name="settings_audio_nav_duck_hint">导航播报时按系统标准做法压低音乐、视频的音量。关掉后播报与音乐、视频同音量混合（共存）。立即生效。</string>
     <string name="settings_audio_media_stream">音乐声道</string>
     <string name="settings_audio_media_stream_hint">一般留「自动」；指定声道号后音乐不走低延迟输出。</string>
     <string name="settings_audio_stream_auto">自动</string>

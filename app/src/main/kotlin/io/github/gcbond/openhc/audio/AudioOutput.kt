@@ -128,6 +128,8 @@ internal class AudioOutput(
             if (on == sounding || (on && finished)) return
             sounding = on
             val controller = focusController() ?: return
+            // 共存模式（不压低音乐）：导航一路不申请焦点，播报与音乐线性混合、音量一致。
+            if (on && usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) return
             if (on) controller.soundStarted(usage) else controller.soundStopped(usage)
         }
 
@@ -313,7 +315,12 @@ internal class AudioOutput(
         val controller = focusController() ?: return
         when (message.action) {
             PhoneAudioFocus.Action.REQUEST ->
-                controller.phoneRequested(usage, AudioFocusPolicy.Gain.ofPhoneFocusType(message.focusType))
+                if (usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) {
+                    // 共存模式：不为导航申请焦点（手机要「短暂，压低别人」，申请会让系统压低媒体那一路）。
+                    Log.i(TAG, "[$attemptId] 手机要导航焦点：共存模式下不申请，播报与音乐同音量混合")
+                } else {
+                    controller.phoneRequested(usage, AudioFocusPolicy.Gain.ofPhoneFocusType(message.focusType))
+                }
             PhoneAudioFocus.Action.ABANDON ->
                 if (message.split || usage != AudioUsage.MEDIA || route == null || route == AudioRoute.MEDIA) {
                     controller.phoneAbandoned(usage)
