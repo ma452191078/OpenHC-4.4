@@ -31,11 +31,14 @@ internal class RtspMessage(
  * 4. SET_PARAMETER（text/parameters、正长度、正文以 CRLF 结尾）的声明区间外可以再多一个 CRLF。
  * 5. 没有 Content-Length/Content-Type 的 200 应答，空行后可以跟以裸 LF 结尾的 Session、Range 两行，
  *    Range 只能是 `npt=now-`。
- * 6. 空的 GET_PARAMETER 保活：只有空 Date 和 CSeq 两个头、目标是 rtsp:// URI，没有结尾空行。
+ * 6. 空的 GET_PARAMETER 保活：只有 Date 和 CSeq 两个头（Date 可以为空，也可以带时间——鸿蒙 3.0 的
+ *    手机投屏约 30 秒后发这种，2026-11 实机）、目标是 rtsp:// URI，没有结尾空行。
  * 7. SETUP 的 200 应答：没有结尾空行，Content-Length 恰好覆盖紧随其后的最后一行 Transport。
+ * 8. 请求少了头部结束的空行（手机切换应用时会发这种）：按 [requestWithoutBlankLine] 兜底拆开。
  *
  * 头名大小写不敏感，任何位置的重复头都拒绝。头行里出现 HTAB 以外的控制字符也拒绝。
- * 异常信息只含计数，不含对端原文。
+ * 异常信息一般只含计数；唯一例外是缺少结束空行的报错会带上消息开头（不可打印字节换成点、
+ * 20 字符以上的连续字母数字长串隐去），用来对照手机发了什么。
  */
 internal object RtspParser {
     private val CONTINUATION_HEADERS = setOf(
@@ -66,7 +69,50 @@ internal object RtspParser {
         object MoreHeaders : AtBlank()
     }
 
-    fun parse(payload: ByteArray): RtspMessage {
+    fun parse(payload: ByteArray): RtspMessage =
+        try {
+            parseStrict(payload)
+        } catch (e: MalformedMessageException) {
+            // 照常拆不开时，再看是不是少了头部结束空行的请求；也不是就照原来的错报。
+            val fallback = try {
+                requestWithoutBlankLine(payload)
+            } catch (ignored: MalformedMessageException) {
+                null
+            }
+            fallback ?: throw e
+        }
+
+    /**
+     * 请求少了头部结束的空行（手机切换应用时会发这种）：头部之后直接接正文。从前往后找一处行首，
+     * 之前的都是合规、不重复的头，其中 Content-Length 正好等于之后的字节数，就从这里分开。整条里有空行的不走这里。
+     */
+    private fun requestWithoutBlankLine(p: ByteArray): RtspMessage? {
+        for (i in 0..p.size - 4) if (isCrlf(p, i) && isCrlf(p, i + 2)) return null
+        val lines = splitLines(p)
+        val firstLine = lines.items.firstOrNull() ?: return null
+        if (!isAscii(p, firstLine.start, firstLine.end)) return null
+        val first = ascii(p, firstLine.start, firstLine.end)
+        requestMethod(first)
+        val values = LinkedHashMap<String, String>()
+        for (k in 1..lines.items.size) {
+            val bodyStart = if (k < lines.items.size) lines.items[k].start else lines.tailStart
+            val declared = values["content-length"]?.let { decimal(it, 5).toInt() }
+            if (declared != null && declared > 0 && p.size - bodyStart == declared && "cseq" in values) {
+                return RtspMessage(first, values, p.copyOfRange(bodyStart, p.size), cseqOf(values))
+            }
+            if (k == lines.items.size) break
+            val line = lines.items[k]
+            if (!isAscii(p, line.start, line.end) || hasControlCharacter(p, line.start, line.end)) return null
+            val text = ascii(p, line.start, line.end)
+            val colon = text.indexOf(':')
+            val name = if (colon > 0) text.substring(0, colon).lowercase() else return null
+            if (!isHeaderName(name) || name in values) return null
+            values[name] = trimSpaceTab(text.substring(colon + 1))
+        }
+        return null
+    }
+
+    private fun parseStrict(payload: ByteArray): RtspMessage {
         val lines = splitLines(payload)
         val firstLine = lines.items.firstOrNull() ?: throw MalformedMessageException("控制消息缺少首行结束符")
         if (!isAscii(payload, firstLine.start, firstLine.end)) throw MalformedMessageException("控制消息首行含非 ASCII 字节")
@@ -91,7 +137,25 @@ internal object RtspParser {
         if (blankLines > 0) throw lengthMismatch(payload.size - lastBlankEnd(lines))
         return keepAliveWithoutBlankLine(payload, lines, first, headers)
             ?: setupReplyWithoutBlankLine(payload, lines, first, headers)
-            ?: throw MalformedMessageException("控制消息缺少头部结束空行")
+            ?: throw MalformedMessageException("控制消息缺少头部结束空行：${shown(payload)}")
+    }
+
+    /** 报错里带上消息开头（不可打印字节换成点、长串隐去），用来对照手机发了什么。 */
+    private fun shown(p: ByteArray): String {
+        val text = buildString {
+            for (i in 0 until minOf(p.size, SHOWN_BYTES)) {
+                val c = p[i].toInt() and 0xFF
+                append(
+                    when (c) {
+                        0x0D -> "\\r"
+                        0x0A -> "\\n"
+                        in 0x20..0x7E -> c.toChar().toString()
+                        else -> "."
+                    },
+                )
+            }
+        }.replace(LONG_TOKEN) { "<隐去 ${it.value.length} 字符>" }
+        return if (p.size > SHOWN_BYTES) "$text…（共 ${p.size} 字节）" else text
     }
 
     private fun splitLines(p: ByteArray): Lines {
@@ -155,11 +219,14 @@ internal object RtspParser {
             (values["content-type"] ?: "").lowercase() == RtspMessage.TEXT_PARAMETERS &&
             first.startsWith("SET_PARAMETER ") && requestMethod(first) == "SET_PARAMETER"
 
-    /** 空 GET_PARAMETER 保活：只有空 Date 和 CSeq，最后一行之后没有空行也没有多余字节。 */
+    /**
+     * 空 GET_PARAMETER 保活：只有 Date 和 CSeq，最后一行之后没有空行也没有多余字节。Date 可以是空的，也可以带时间
+     * （鸿蒙 3.0 的手机投屏约 30 秒后发这种，2026-11 实机）。
+     */
     private fun keepAliveWithoutBlankLine(p: ByteArray, lines: Lines, first: String, headers: HeaderTable): RtspMessage? {
         val values = headers.values
         val matches = lines.tailStart == p.size && first.startsWith("GET_PARAMETER rtsp://") &&
-            values.size == 2 && values["date"] == "" && "cseq" in values &&
+            values.size == 2 && "date" in values && "cseq" in values &&
             printableOutsideCrlf(p) && requestMethod(first) == "GET_PARAMETER"
         return if (matches) RtspMessage(first, values, EMPTY, cseqOf(values)) else null
     }
@@ -283,6 +350,9 @@ internal object RtspParser {
     private const val NPT_NOW = "npt=now-"
     private const val CR: Byte = 0x0D
     private const val LF: Byte = 0x0A
+
+    private const val SHOWN_BYTES = 160
+    private val LONG_TOKEN = Regex("[0-9A-Za-z+/]{20,}")
 
     private fun isCrlf(p: ByteArray, at: Int) = at >= 0 && at + 1 < p.size && p[at] == CR && p[at + 1] == LF
 

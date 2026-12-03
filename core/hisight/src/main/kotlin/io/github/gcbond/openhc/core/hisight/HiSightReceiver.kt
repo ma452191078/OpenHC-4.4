@@ -76,6 +76,9 @@ class HiSightReceiver(
     private var optionsReceived = false
     /** 已经写过诊断说明的兼容点；同一个点只写一次，避免保活包重复刷日志。 */
     private val noted = HashSet<String>()
+
+    /** 能力消息正文类型不符的说明只写一次。 */
+    private var contentTypeNoted = false
     private var lastCseq = 0
     private var setup: MediaSetup? = null
     private var videoConnected = false
@@ -311,6 +314,8 @@ class HiSightReceiver(
      * 纯血鸿蒙发的正好一行：`encrypt_description: encrypt_list=aes128ctr;version=1` 加 CRLF。鸿蒙 4.x 的手机按「正好一行」
      * 的旧规则会被拒（2026-11 多份报告，原文没拿到），所以行数、换行符、结尾换行、多出来的字段和 `encrypt_list` 写成列表都放宽，
      * 不是标准格式时把正文交出来写日志（[HiSightOutput.Note]）；仍然拒绝时把正文带进报错（屏幕上的「协议错误」里能看到）。
+     * 字段名大小写不敏感、值两端成对的引号去掉、`encrypt_list` 可以用逗号或空格分隔（0.2.7 主线）；
+     * 正文里没有那一行时退到头部同名的 `encrypt_description` 字段（0.2.7 主线，鸿蒙 4.3 实测连不上的一类写法）。
      *
      * 加密已经按密文自动识别时（手机先加密、后补选加密方式），这一条只当确认，不再切换状态。
      */
@@ -321,23 +326,27 @@ class HiSightReceiver(
         if (message.body.any { it < 0 }) throw MalformedMessageException("加密选择正文含非 ASCII 字节（${message.body.size} 字节）")
         val text = String(message.body, Charsets.US_ASCII)
         val lines = text.split('\n').map { ParameterText.trimSpaceTab(it.removeSuffix("\r")) }.filter { it.isNotEmpty() }
-        val line = lines.firstOrNull { ParameterText.trimSpaceTab(it.substringBefore(':', "")) == "encrypt_description" }
+        val line = lines.firstOrNull { ParameterText.trimSpaceTab(it.substringBefore(':', "")).lowercase() == "encrypt_description" }
+            ?.substringAfter(':')
+            ?: message.header("encrypt_description")
             ?: throw MalformedMessageException("加密选择缺少 encrypt_description：${visible(text)}")
         val fields = LinkedHashMap<String, String>()
-        for (item in line.substringAfter(':').split(';')) {
+        for (item in line.split(';')) {
             val eq = item.indexOf('=')
             if (eq < 0) continue
-            val name = ParameterText.trimSpaceTab(item.substring(0, eq))
-            // 不用 putIfAbsent：低版本安卓没有。同名字段取第一个。
-            if (name !in fields) fields[name] = ParameterText.trimSpaceTab(item.substring(eq + 1))
+            val name = ParameterText.trimSpaceTab(item.substring(0, eq)).lowercase()
+            // 不用 putIfAbsent：低版本安卓没有。同名字段取第一个；值两端成对的引号去掉。
+            if (name !in fields) fields[name] = unquote(ParameterText.trimSpaceTab(item.substring(eq + 1)))
         }
-        val ciphers = fields["encrypt_list"].orEmpty().split(',').map { ParameterText.trimSpaceTab(it).lowercase() }
+        val ciphers = fields["encrypt_list"].orEmpty().split(',', ' ').map { ParameterText.trimSpaceTab(it).lowercase() }
+        if (AES128CTR !in ciphers) throw MalformedMessageException("加密选择里没有 aes128ctr：${visible(text)}")
         val version = fields["version"]
-        if (AES128CTR !in ciphers || (version != null && version != "1")) {
-            throw MalformedMessageException("只支持 aes128ctr / version 1 的加密选择：${visible(text)}")
+        // 加密版本决定密钥和计数器的用法，本端只实现了 1：别的版本放过去也解不开，直接报错。
+        if (version != null && version != "1" && version != "1.0") {
+            throw MalformedMessageException("只支持 version 1 的加密选择：${visible(text)}")
         }
         val standard = lines.size == 1 && text.endsWith("\r\n") && countCrlf(text) == 1 &&
-            fields.keys == setOf("encrypt_list", "version") && ciphers == listOf(AES128CTR)
+            fields.keys == setOf("encrypt_list", "version") && ciphers == listOf(AES128CTR) && version == "1"
         if (!standard) out += HiSightOutput.Note("手机的加密选择不是标准的一行格式，已按宽松规则接受：${visible(text)}")
         out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
         if (cryptoAutoDetected) note(out, "crypto-auto-confirmed", "加密已经生效，之后补到的加密选择只作确认")
@@ -347,14 +356,21 @@ class HiSightReceiver(
 
     /**
      * 手机的 OPTIONS：只在收到时回 200 并发出本机的一次 OPTIONS（用来告诉手机本机支持的方法）。
-     * 加密协商之前的明文 OPTIONS 也接受，按顺序无关处理。
+     * 加密协商之前的明文 OPTIONS 也接受，按顺序无关处理。重复的 OPTIONS、带正文的 OPTIONS（0.2.7 主线）
+     * 也照常回 200、不断开；本机自己的 OPTIONS 只发一次。
      */
     private fun handleOptions(message: RtspMessage, out: MutableList<HiSightOutput>, wallClockMillis: Long) {
-        if (message.body.isNotEmpty() || optionsReceived) {
-            throw MalformedMessageException("OPTIONS 带正文或重复")
+        val date = date(wallClockMillis)
+        if (optionsReceived) {
+            out += HiSightOutput.Note("手机的 OPTIONS 重复，照常回 200")
+            out += sendControl(RtspTemplates.ok(message.cseq, date, withPublic = true))
+            return
+        }
+        if (message.body.isNotEmpty()) {
+            out += HiSightOutput.Note("手机的 OPTIONS 带正文，照常回 200")
+            out += sendControl(RtspTemplates.ok(message.cseq, date, withPublic = true))
         }
         if (!cryptoReady) note(out, "options-plaintext", "手机在加密协商前发了明文 OPTIONS，已按顺序无关接受")
-        val date = date(wallClockMillis)
         out += sendControl(RtspTemplates.ok(message.cseq, date, withPublic = true))
         val cseq = nextCseq()
         out += sendControl(RtspTemplates.options(cseq, date))
@@ -376,7 +392,8 @@ class HiSightReceiver(
         val trigger = fields[ParameterText.TRIGGER]
         if (trigger == "TEARDOWN") {
             if (!message.isTextParameters || fields.size != 1) {
-                throw MalformedMessageException("结束触发必须是单独的 text/parameters 正文")
+                // 0.2.7 主线：写法不标准也照常结束，不再按协议错误拆连接。
+                out += HiSightOutput.Note("手机的结束触发不是单独的 text/parameters 正文，照常结束")
             }
             if (!cryptoReady) note(out, "teardown-before-crypto", "手机在加密协商前要求结束投屏，已按顺序无关接受")
             out += sendControl(RtspTemplates.ok(message.cseq, date(wallClockMillis)))
@@ -481,7 +498,8 @@ class HiSightReceiver(
      * 能力请求（GET_PARAMETER、能力选择）不强制先完成加密与 OPTIONS 协商：不同手机版本的发法不一样，
      * 有的先 OPTIONS 再查能力，有的（鸿蒙 4.2 一类）直接查能力、不发或晚发 OPTIONS，有的连加密选择
      * 都不单独发。这里按「收到什么就处理什么」接受，只写一条诊断说明；对端发的是明文（否则解不出来），
-     * 应答也走当前状态，之后的 ANNOUNCE 再切加密。能力正文本身的类型仍然严格校验。
+     * 应答也走当前状态，之后的 ANNOUNCE 再切加密。正文类型不是 text/parameters 时（0.2.7 主线）
+     * 第一次记一条说明、照常按参数读，不再按协议错误结束。
      */
     private fun requireNegotiationReady(message: RtspMessage, out: MutableList<HiSightOutput>) {
         if (!cryptoReady) {
@@ -489,8 +507,9 @@ class HiSightReceiver(
         } else if (!optionsReceived) {
             note(out, "caps-before-options", "手机的能力请求早于 OPTIONS，已按顺序无关接受")
         }
-        if (message.body.isNotEmpty() && !message.isTextParameters) {
-            throw MalformedMessageException("能力正文缺少 text/parameters 类型")
+        if (message.body.isNotEmpty() && !message.isTextParameters && !contentTypeNoted) {
+            contentTypeNoted = true
+            out += HiSightOutput.Note("手机的能力消息正文类型不是 text/parameters，照常按参数读")
         }
     }
 
@@ -520,6 +539,13 @@ class HiSightReceiver(
         return if (shown.length <= maxChars) shown else shown.take(maxChars) + "…（共 ${text.length} 字符）"
     }
 
+    private fun unquote(value: String): String =
+        if (value.length >= 2 && (value[0] == '"' || value[0] == '\'') && value.last() == value[0]) {
+            value.substring(1, value.length - 1)
+        } else {
+            value
+        }
+
     private fun countCrlf(text: String): Int {
         var count = 0
         var i = text.indexOf("\r\n")
@@ -538,8 +564,8 @@ class HiSightReceiver(
         const val AES128CTR = "aes128ctr"
         const val NOTE_MAX_CHARS = 200
 
-        /** 能力选择原文写诊断日志时的长度上限（比一般说明长，专用于能力选择）。 */
-        const val SELECTION_NOTE_MAX_CHARS = 600
+        /** 能力选择原文写诊断日志时的长度上限（比一般说明长，专用于能力选择；0.2.7 主线放宽到 1200）。 */
+        const val SELECTION_NOTE_MAX_CHARS = 1_200
 
         /** [visible] 里只写长度的长串。 */
         private val LONG_TOKEN = Regex("[0-9A-Za-z+/]{20,}")
