@@ -344,6 +344,23 @@ class MicSessionTest {
     }
 
     @Test
+    fun closeTriggerEndsTheStreamEvenWithServiceLevelSessionId() {
+        val recorder = MicRecorder()
+        val session = streaming(recorder)
+        // 华为手机录音/通话结束时发 CLOSE，DataSessionID 是 0（服务级关闭，不是当前会话的编号）。
+        val close = session.feed(DmsdpChannel.CONTROL, trigger("CLOSE", sessionId = "0", cseq = "19"), now)
+        assertEquals(
+            listOf("DMSDP/1.0 200 OK\r\nServiceID: mic1\r\nServiceType: 2\r\nDataSessionID: 0\r\nCSeq: 19\r\n\r\n"),
+            texts(close),
+        )
+        assertTrue(close.contains(DmsdpAction.CloseMicTransport))
+        assertEquals(MicEndReason.PEER_CLOSE, recorder.only<MicEvent.Stopped>().reason)
+        assertTrue(session.sendMicAudio(ByteArray(640), 0, 640, now).isEmpty(), "关闭之后不再送")
+        val again = texts(session.feed(DmsdpChannel.CONTROL, trigger("CLOSE", sessionId = "0", cseq = "20"), now))
+        assertEquals(1, again.size, "没有关着的会话时也回 200，不再发别的")
+    }
+
+    @Test
     fun newSessionIdReplacesTheOldOneAndPeerCloseEndsIt() {
         val recorder = MicRecorder()
         val session = streaming(recorder)

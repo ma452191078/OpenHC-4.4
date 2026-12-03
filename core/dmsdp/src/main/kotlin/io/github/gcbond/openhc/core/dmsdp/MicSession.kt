@@ -25,6 +25,9 @@ import java.security.SecureRandom
  * 3. 手机收到 200 后**去连「车机 IP : S」**；连上即开始推流（车机 → 手机），载荷与分帧见 [MicPacketizer]。
  * 4. 手机拆除：同样的 `SET_PARAMETER`，正文 `msdp_trigger_method: TEARDOWN`（也可能直接发 `TEARDOWN` 请求），
  *    车机回 200、关掉这次的资源。会话中手机还可能发 `SET_PARAMETER` 带 `AudioParameter`（新的采样参数），回 200 照办。
+ *    手机还会发 `msdp_trigger_method: CLOSE`（服务级关闭，`DataSessionID` 常为 0，录音/通话结束时发）：回 200 并结束
+ *    当前的麦克风会话、停止采集——不处理会让上一次的 AudioRecord 一直占着车机麦克风，下次要麦克风就开不了
+ *    （实测：华为手机录视频借车机麦克风，前一次的 CLOSE 被忽略后新会话推流全静音）。
  *
  * 同一时间只有一个数据会话；新的 DataSessionID 触发时先拆旧的。格式不对只出诊断、不回应、不抛异常。
  *
@@ -191,6 +194,7 @@ internal class MicSession(
                 when {
                     trigger.equals(TRIGGER_OPTIONS, ignoreCase = true) -> onTriggerOptions(message)
                     trigger.equals(TRIGGER_TEARDOWN, ignoreCase = true) -> onTeardown(message)
+                    trigger.equals(TRIGGER_CLOSE, ignoreCase = true) -> onClose(message)
                     trigger != null -> unhandled(message, "手机触发了没实现的麦克风操作「${trigger.take(32)}」，没有应答")
                     message.header(AUDIO_PARAMETER) != null -> onAudioParameter(message)
                     else -> unhandled(message, "麦克风服务的 SET_PARAMETER 没有触发字段，没有应答")
@@ -269,6 +273,22 @@ internal class MicSession(
             end(active, MicEndReason.PEER_TEARDOWN)
         } else {
             note(null, "手机拆除的麦克风会话 $sessionId 不是当前的，已回 200")
+        }
+    }
+
+    /**
+     * 手机关闭麦克风（`msdp_trigger_method: CLOSE`，服务级关闭）：回 200、结束当前的麦克风会话、停止采集。
+     * `DataSessionID` 常为 0（不是当前会话的编号），按服务级处理——只要有关着的会话就拆掉。
+     */
+    private fun onClose(message: DmsdpMessage) {
+        val sessionId = message.header(DATA_SESSION_ID)?.takeIf { SESSION_ID.matches(it) } ?: "0"
+        val cseq = message.header(CSEQ)
+        if (cseq != null && cseq.length <= MAX_CSEQ_DIGITS && isAsciiDecimal(cseq)) reply(sessionId, cseq)
+        val active = current
+        if (active != null) {
+            end(active, MicEndReason.PEER_CLOSE)
+        } else {
+            note(null, "手机关闭麦克风时没有关着的会话，已回 200")
         }
     }
 
@@ -416,6 +436,7 @@ internal class MicSession(
         const val TRANSPORT = "Transport"
         const val TRIGGER_OPTIONS = "OPTIONS"
         const val TRIGGER_TEARDOWN = "TEARDOWN"
+        const val TRIGGER_CLOSE = "CLOSE"
 
         /** 数据会话消息里麦克风的服务类型（与服务声明相同）。 */
         const val DATA_SERVICE_TYPE = "2"
