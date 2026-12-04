@@ -1,6 +1,9 @@
 package io.github.gcbond.openhc.input
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -40,6 +43,7 @@ object MediaKeys {
     private var appContext: Context? = null
     private var target: Target? = null
     private var session: MediaKeySession? = null
+    private var mediaButtonReceiver: BroadcastReceiver? = null
 
     /** 这次连接可以发键了（手机选回了按键事件、接受了 PLAY）。 */
     fun ready(context: Context, target: Target) {
@@ -159,17 +163,58 @@ object MediaKeys {
         }
     }
 
-    /** 媒体按钮会话只在「按键就绪」且「替手机拿着媒体焦点」时存在。 */
+    /**
+     * 按键转发的两条路都在这里开关：
+     * - 亿咖通车机（帝豪等）的方向盘键被系统按键策略吃掉，不会派发到窗口，也不会进 MediaSession；
+     *   但系统会把它包装成 android.intent.action.MEDIA_BUTTON 有序广播。用一个高优先级接收器截住，
+     *   把自定义键码映射成标准的上一首 / 下一首发给手机（安卓 4.x 也有效）。
+     * - MediaSession 只在 API 21+ 且我们替手机拿着媒体焦点时存在，处理标准媒体键、不在前台的情况。
+     */
     private fun updateSession(why: String) {
         val current = target
-        val want = current != null && current.keysReady && current.mediaFocus
+        val keysReady = current != null && current.keysReady
+
+        if (keysReady && mediaButtonReceiver == null) {
+            val context = appContext
+            if (context != null) {
+                val receiver = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) {
+                        if (onMediaButtonBroadcast(intent)) abortBroadcast()
+                    }
+                }
+                val filter = IntentFilter(Intent.ACTION_MEDIA_BUTTON)
+                filter.priority = MEDIA_BUTTON_PRIORITY
+                try {
+                    context.registerReceiver(receiver, filter)
+                    mediaButtonReceiver = receiver
+                    Log.i(TAG, "注册车机方向盘键广播接收器（$why）：优先级 $MEDIA_BUTTON_PRIORITY，拦截自定义媒体键")
+                } catch (e: Exception) {
+                    Log.w(TAG, "注册方向盘键广播接收器失败（${e.javaClass.simpleName}：${e.message}）")
+                }
+            }
+        } else if (!keysReady && mediaButtonReceiver != null) {
+            try {
+                mediaButtonReceiver?.let { appContext?.unregisterReceiver(it) }
+            } catch (e: Exception) {
+                Log.w(TAG, "注销方向盘键广播接收器失败（${e.javaClass.simpleName}：${e.message}）")
+            }
+            mediaButtonReceiver = null
+            Log.i(TAG, "注销车机方向盘键广播接收器（$why）：方向盘键交还车机")
+        }
+
+        val want = keysReady && current?.mediaFocus == true
         val open = session
         if (want && open == null) {
             val context = appContext ?: return
+            // MediaSession 是 API 21 才有；安卓 4.1～4.4 上不建会话，标准媒体键靠上面的广播接收器补。
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.LOLLIPOP) {
+                Log.i(TAG, "安卓 5.0 以前没有媒体会话，标准媒体键由 MEDIA_BUTTON 广播接收器处理")
+                return
+            }
             session = try {
                 MediaKeySession(context, SESSION_TAG, SessionListener)
             } catch (e: RuntimeException) {
-                Log.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能在投屏页前台时转键")
+                Log.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能靠广播接收器转键")
                 null
             }
             if (session != null) Log.i(TAG, "建媒体按钮会话（$why）：不在前台时按方向盘也转给手机")
@@ -178,6 +223,21 @@ object MediaKeys {
             session = null
             Log.i(TAG, "关媒体按钮会话（$why）：不在前台时方向盘键交还车机")
         }
+    }
+
+    /** 车机自定义 MEDIA_BUTTON 广播：返回 true 表示已转给手机、调用方要 abortBroadcast。 */
+    private fun onMediaButtonBroadcast(intent: Intent): Boolean {
+        @Suppress("DEPRECATION")
+        val event = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? KeyEvent ?: return false
+        val command = MediaKeyForwarder.commandForEcarx(event.keyCode) ?: return false
+        val result = forwarder.onCommand(command)
+        if (!result.handled) {
+            Log.i(TAG, "收到车机 ${MediaKeyForwarder.label(event.keyCode)} 广播，但${result.note}（不拦截）")
+            return false
+        }
+        Log.i(TAG, "收到车机 ${MediaKeyForwarder.label(event.keyCode)} 广播（来自 MEDIA_BUTTON）：${result.note}，拦截后转给手机")
+        deliver(result)
+        return true
     }
 
     private object SessionListener : MediaKeySession.Listener {
@@ -193,4 +253,7 @@ object MediaKeys {
     private fun yesNo(value: Boolean) = if (value) "是" else "否"
 
     private const val SESSION_TAG = "OpenHC"
+
+    /** 系统 AudioService 的 MEDIA_BUTTON 接收器优先级是 1000；用 2000 保证先拿到车机自定义键。 */
+    private const val MEDIA_BUTTON_PRIORITY = 2000
 }

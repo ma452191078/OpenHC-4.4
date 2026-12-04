@@ -332,12 +332,13 @@ class ConnectionController(context: Context) {
         }
         val bluetooth = BluetoothAddressPolicy.choose(DeviceInfo.systemBluetoothAddress(app), settings.manualBluetoothAddress)
         val fullScreen = settings.fullScreen
+        // 先写入本次的全屏设置：screenFor 首次连接时要按它决定画布是否扣导航栏（全屏开=整屏，不留黑边）。
+        DisplayArea.activeFullScreen = fullScreen
         val display = try {
             DisplayPlan.resolve(DisplayArea.screenFor(app), ResolutionChoice.Auto, settings.fps)
         } catch (e: IllegalArgumentException) {
             return block(Notice.StartFailed("屏幕参数不对：${e.message}"))
         }
-        DisplayArea.activeFullScreen = fullScreen
         val clarity = ClarityPreferences(app).clarity
         val port = try {
             pickControlPort()

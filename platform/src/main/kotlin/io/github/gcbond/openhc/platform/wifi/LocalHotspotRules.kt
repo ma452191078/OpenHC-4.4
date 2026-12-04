@@ -348,6 +348,10 @@ object LocalHotspotRules {
     private val EXCLUDED_PREFIXES = listOf(
         "lo", "tun", "ppp", "rmnet", "r_rmnet", "rev_rmnet", "ccmni", "rndis", "usb", "ncm", "p2p", "dummy",
         "ip6tnl", "ip_vti", "sit", "ifb", "bt-pan", "clat", "v4-", "veth", "eth", "bond", "radio", "epdg", "seth", "mhi",
+        // ECARX 车机的 T-Box 蜂窝模块网卡叫 tbox0，自带 192.168.225.x 网段地址，绝不可能承载 WiFi 热点。
+        // 之前没排除它，hasHotspotAddress() 把它的地址当成热点网关，系统明明报 getWifiApState=11（DISABLED）
+        // 却误判「热点已开」直接复用，跳过申请，手机连到假热点卡在「等待手机连入热点」。
+        "tbox",
     )
 
     /** 热点常用的网卡名前缀（最像热点的排前面）。 */

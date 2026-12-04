@@ -21,18 +21,20 @@ internal data class QrPinSize(val qr: Float, val pinBox: Float, val pinGap: Floa
  * 太大会把连接码挤掉。连接码一整行不能比可用宽度还宽，放不下时左右间距按方框大小等比缩。
  */
 internal object QrPinLayout {
-    const val MAX_QR = 340f
-    const val MIN_QR = 110f
+    // 车机屏幕大、人离屏幕远，二维码要尽量大才好扫（0.0.10 原版过小）。上限/保底都上调。
+    const val MAX_QR = 440f
+    const val MIN_QR = 140f
     const val FLOOR_QR = 72f
-    const val PIN_BOX = 100f
-    const val PIN_BOX_COMPACT = 56f
+    // 连接码只是手输兜底（PIN 已在二维码内容里），方框压小、间距收紧，把空间让给二维码。
+    const val PIN_BOX = 64f
+    const val PIN_BOX_COMPACT = 44f
     /** 连接码方框上限：高度富余时也不把方框撑成巨块，避免挤掉底部提示。 */
-    const val MAX_PIN = 56f
-    const val MIN_PIN = 32f
-    const val PIN_GAP = 16f
+    const val MAX_PIN = 44f
+    const val MIN_PIN = 26f
+    const val PIN_GAP = 12f
     const val PIN_GAP_RATIO = 0.16f
-    const val PIN_TOP = 16f
-    const val PIN_TOP_COMPACT = 12f
+    const val PIN_TOP = 10f
+    const val PIN_TOP_COMPACT = 8f
 
     /** 二维码上下各留的空。 */
     const val QR_MARGIN = 6f

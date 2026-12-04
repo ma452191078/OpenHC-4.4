@@ -1256,7 +1256,7 @@ class WirelessController(
             // 会话在手机认证通过后才要热点；无线开着时热点已经先开好留着，这里直接接手。之前排的「恢复车机 WiFi」作废。
             startHotspot = { events ->
                 wifiRestore.onHotspotRequested()
-                LocalHotspotOwner.get(app).create(events) { Log.i(TAG, "[$id] 热点：$it") }
+                LocalHotspotOwner.get(app).create(events) { Log.w(TAG, "[$id] 热点：$it") }
             },
             // 直连：不开热点、不动车机自己的 WiFi，所以也不排「恢复车机 WiFi」。
             startDirect = if (directGroup) {
@@ -1746,7 +1746,7 @@ class WirelessController(
     /** 申请把热点开好留着；之前排的「恢复车机 WiFi」复查作废（WiFi 马上又会被热点顶掉）。 */
     private fun warmHotspot() {
         wifiRestore.onHotspotRequested()
-        LocalHotspotOwner.get(app).keepWarm { Log.i(TAG, "热点：$it") }
+        LocalHotspotOwner.get(app).keepWarm { Log.w(TAG, "热点：$it") }
     }
 
     private companion object {

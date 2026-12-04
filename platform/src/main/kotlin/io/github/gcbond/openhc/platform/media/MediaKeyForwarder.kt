@@ -99,6 +99,20 @@ class MediaKeyForwarder {
         const val KEYCODE_MEDIA_PLAY = 126
         const val KEYCODE_MEDIA_PAUSE = 127
 
+        // 亿咖通（2019 帝豪 / ecarx）车机 keylayout 里的方向盘键，被系统按键策略吃掉，
+        // 但会作为 android.intent.action.MEDIA_BUTTON 有序广播发出来（见 ecarx.policy MultimediaPolicy）。
+        const val KEYCODE_ECARX_WMEDIA_NEXT = 0xe1 // ECARX_WMEDIA_NEXT_HANGUP / ECARX_RMEDIA_NEXT
+        const val KEYCODE_ECARX_WMEDIA_PREVIOUS = 0xe2 // ECARX_WMEDIA_PREVIOUS_HOLD / ECARX_RMEDIA_PREVIOUS
+        const val KEYCODE_ECARX_MEDIA_NEXT = 0xfe // ECARX_MEDIA_NEXT（面板媒体键）
+        const val KEYCODE_ECARX_MEDIA_PREVIOUS = 0xfd // ECARX_MEDIA_PREVIOUS
+
+        /** 车机自定义键码 → 标准播放控制命令；不是这些键就返回 null。 */
+        fun commandForEcarx(keyCode: Int): Command? = when (keyCode) {
+            KEYCODE_ECARX_WMEDIA_NEXT, KEYCODE_ECARX_MEDIA_NEXT -> Command.NEXT
+            KEYCODE_ECARX_WMEDIA_PREVIOUS, KEYCODE_ECARX_MEDIA_PREVIOUS -> Command.PREVIOUS
+            else -> null
+        }
+
         /** 转给手机的媒体键（安卓键码）。 */
         val KEY_CODES: Set<Int> = setOf(
             KEYCODE_MEDIA_PLAY_PAUSE, KEYCODE_MEDIA_STOP, KEYCODE_MEDIA_NEXT, KEYCODE_MEDIA_PREVIOUS,
@@ -118,6 +132,8 @@ class MediaKeyForwarder {
                 KEYCODE_MEDIA_FAST_FORWARD -> "快进"
                 KEYCODE_MEDIA_PLAY -> "播放"
                 KEYCODE_MEDIA_PAUSE -> "暂停"
+                KEYCODE_ECARX_WMEDIA_NEXT, KEYCODE_ECARX_MEDIA_NEXT -> "车机下一首"
+                KEYCODE_ECARX_WMEDIA_PREVIOUS, KEYCODE_ECARX_MEDIA_PREVIOUS -> "车机上一首"
                 else -> "键"
             }
             return "$name($keyCode)"

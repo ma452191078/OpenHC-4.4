@@ -262,7 +262,11 @@ class LocalHotspotOwner private constructor(context: Context) {
             if (stopped || stage != Stage.WAITING_ADDRESS) return
             // 车机自己的 WiFi 还开着（能一边连 WiFi 一边开热点）时，「只有一个 wlan 地址就用它」的兜底推迟一会儿再用，
             // 免得热点网卡的地址还没出现就选了车机 WiFi 的地址；开热点时 WiFi 会断开的车机不用等。
-            val wlanFallback = !stationEnabled() || now() >= wlanFallbackAt
+            // 这台 4.4 车机申请热点前会先关掉 station WiFi。若 WiFi 没关干净，兜底不能把车机自己的 station
+            // 地址当成热点地址交出去——那会让应用误以为热点已就绪，界面一直停在「等待手机连入热点」，
+            // 而手机其实根本搜不到这个热点。只有本来就没打算关 WiFi 的情况才允许这个兜底。
+            val forcedStationOff = stationWasOnBeforeHotspot && Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+            val wlanFallback = !stationEnabled() || (!forcedStationOff && now() >= wlanFallbackAt)
             val picked = LocalHotspotRules.pickInterface(before, snapshot(), stationIpv4(), wlanFallback)
             // 挂上了热点信息回调、回报还没到：再等一会儿（最多 INFO_WAIT_MS），拿到实际频率和 BSSID 再交出去。
             val waitInfo = infoWatcher?.let { it.registered && it.frequencyMhz == 0 } == true && now() < infoDeadline
@@ -441,9 +445,27 @@ class LocalHotspotOwner private constructor(context: Context) {
             onSystemStarted(config)
             return
         }
-        before = snapshot()
-        val stationOn = stationEnabled()
+        var stationOn = stationEnabled()
         if (stationOn) stationNote = true
+        // 老系统上车机 WiFi 开着时开热点会静默失败（实测 ECARX CS11 安卓 4.4）：系统收下 setWifiApEnabled
+        // 但 ap 网卡起不来，车机一直等手机加入却根本没有热点。申请前先关掉车机 WiFi、等它真的关下去再申请。
+        // 关掉的 WiFi 由 WifiRestore 在连接结束后恢复（stationWasOnBeforeHotspot 记着）。
+        // 同步等：看门狗 wake 和本方法在同一条工作线程，等待期间它排不进来，不会误报「系统没回应」。
+        if (stationOn) {
+            disableStationForHotspot()
+            val deadline = now() + STATION_OFF_WAIT_MS
+            while (stationEnabled() && now() < deadline) {
+                Thread.sleep(STATION_OFF_POLL_MS)
+            }
+            stationOn = stationEnabled()
+            note(
+                if (stationOn) "请求关车机 WiFi 后等了 ${STATION_OFF_WAIT_MS / 1000} 秒还没关下去，照旧申请热点"
+                else "车机 WiFi 已关掉，现在申请热点",
+            )
+        }
+        // 快照必须在 station WiFi 关掉之后拍：之前在关之前拍，before 里带着 station 的地址，
+        // pickInterface 会把它和热点地址混在一起，选错网卡（表现为界面停在「等待手机连入热点」）。
+        before = snapshot()
         note(
             "用系统的隐藏接口申请热点（安卓 8.0 以下没有官方本地热点接口；车机 WiFi " +
                 "${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）",
@@ -462,6 +484,31 @@ class LocalHotspotOwner private constructor(context: Context) {
             )
         }
         if (enabled != true) return rejected("这台机器的系统不让应用开热点（安卓 8.0 以下靠系统的隐藏接口，它被拦或没有）")
+        // 4.4 上的静默失败：调用返回 true、系统也进了 SoftApStartedState，但 AP 网卡根本没起来。
+        // 把调用后的系统状态记进诊断，方便区分「系统没答应」和「答应了但网卡没起来」。
+        note("开热点隐藏调用返回后：getWifiApState=${apState(manager) ?: "读不到"}，网卡=${snapshot().keys.sorted()}")
+        // 2026-12-03 修正：0.3.3 成功版在这里会轮询 getWifiApState，ENABLED 才算开好、FAILED 立即报错；
+        // 新版原来返回 true 就直接读配置往下走，状态 14（4.4 的 FAILED）被当成成功，发给手机一个
+        // 根本没起来的热点，界面卡在「等待手机连入热点」。现在轮询确认真起来再继续。
+        // 看门狗 wake 与本方法在同一条工作线程，等待期间排不进来，不会被误判「系统没回应」。
+        val startDeadline = now() + LEGACY_START_WAIT_MS
+        var confirmed = false
+        while (true) {
+            val stateNow = apState(manager)
+            if (stateNow != null && stateNow in AP_FAILED_STATES) {
+                return rejected("系统开热点失败（getWifiApState=$stateNow，4.4 里这个状态就是失败）")
+            }
+            if ((stateNow != null && stateNow in AP_ENABLED_STATES) || hasHotspotAddress()) {
+                confirmed = true
+                break
+            }
+            if (now() >= startDeadline) break
+            Thread.sleep(LEGACY_START_POLL_MS)
+        }
+        note(
+            "开热点状态确认：${if (confirmed) "已起来" else "没读到明确成功，按原流程继续等网卡地址"}；" +
+                "getWifiApState=${apState(manager) ?: "读不到"}，网卡=${snapshot().keys.sorted()}",
+        )
         // 开好了：读回真实生效的配置——部分 ROM 会改应用预设的网络名和口令，必读回；后面交给和官方腿一样的流程。
         val effective = callHidden(manager, "getWifiApConfiguration", arrayOf()) as? WifiConfiguration
             ?: return rejected("热点开了，但读不回系统的热点配置（网络名和口令给不出）")
@@ -481,12 +528,22 @@ class LocalHotspotOwner private constructor(context: Context) {
         val state = apState(manager)
         val byBool = (callHidden(manager, "isWifiApEnabled", arrayOf()) as? Boolean) == true
         var byState = byBool || (state != null && state in AP_ENABLED_STATES)
-        var byAddress = !byState && hasHotspotAddress()
+        // 系统明确说热点关着（getWifiApState 是 DISABLED/DISABLING）时，绝不再按网卡地址猜「已开」：
+        // ECARX 车机的 T-Box 网卡 tbox0 自带 192.168.225.x 地址，之前被当成热点网关，明明 state=11
+        // 却误判复用，跳过申请、手机连到假热点。地址兜底只在状态「读不到」时才可用。
+        val systemSaysOff = state != null && state in AP_DISABLED_STATES
+        var byAddress = !byState && !systemSaysOff && hasHotspotAddress()
         note(
             "系统热点状态：getWifiApState=${state ?: "读不到"}，isWifiApEnabled=$byBool，" +
-                "按状态=$byState，按网卡地址=$byAddress，有地址的网卡=${snapshot().keys.sorted()}",
+                "按状态=$byState，按网卡地址=$byAddress，系统明确说关=$systemSaysOff，有地址的网卡=${snapshot().keys.sorted()}",
         )
         if (byState || byAddress) return true
+        // 系统明确报失败（AOSP 4.4 是 14）：绝不能当成「正在开」再等，更不能按「已开」复用。
+        // 之前把 14 放进过渡态，车机开热点失败后就卡在「等待手机连入热点」。
+        if (state != null && state in AP_FAILED_STATES) {
+            note("系统热点状态是失败（getWifiApState=$state），不当成已开，接着自己申请")
+            return false
+        }
         if (state == null || state !in AP_TRANSITION_STATES) return false
         // 正在开/关热点的过渡态：等它稳定，再决定是复用还是自己开。
         val deadline = now() + AP_SETTLE_WAIT_MS
@@ -505,6 +562,24 @@ class LocalHotspotOwner private constructor(context: Context) {
         // 一直没稳定：按车主的热点正在开处理，走复用；配置读不回时会明确报错，不会去改掉他的热点。
         note("热点一直处在过渡态（getWifiApState=$state），按已开着处理")
         return true
+    }
+
+    /**
+     * 申请热点前关掉车机自己的 WiFi（终端模式）：老系统 WiFi 开着时开热点会静默失败。
+     * 关不掉只记日志，后面照旧申请（部分 ROM 不让应用关 WiFi，不能因此卡住连接）。只在工作线程上调用。
+     */
+    @Suppress("DEPRECATION")
+    private fun disableStationForHotspot() {
+        note("车机 WiFi 开着，先关掉它再开热点（这个系统 WiFi 开着时热点起不来）")
+        try {
+            if (wifi?.setWifiEnabled(false) != true) {
+                note("请求关车机 WiFi 没被接受，等一会儿照旧申请热点")
+            }
+        } catch (e: SecurityException) {
+            note("没有权限关车机 WiFi（${e.message}），照旧申请热点")
+        } catch (e: RuntimeException) {
+            note("关车机 WiFi 出错：${e.javaClass.simpleName}，照旧申请热点")
+        }
     }
 
     /** 读系统热点状态；4.4 起方法名有 getWifiApState，个别 ROM 是 getWifiApEnabledState。 */
@@ -672,6 +747,9 @@ class LocalHotspotOwner private constructor(context: Context) {
     /**
      * 关 5.0～7.x 反射腿开的热点：反射 setWifiApEnabled(false)。关不掉最多是热点还开着（车机上像开了个人热点），
      * 不该让关热点的路径抛出去——异常一律在 [callHidden] 里吞掉记日志。
+     *
+     * 说明：按本次要求，关闭保持上游原版逻辑（传读回的 WifiConfiguration），不加入「传 null + 延迟补关」的
+     * 关闭修复；打开侧的修复（关 WiFi 后申请、状态确认、tbox 误判排除等）不受影响。
      */
     @Suppress("DEPRECATION")
     private fun closeLegacyHotspot(held: Any) {
@@ -873,16 +951,35 @@ class LocalHotspotOwner private constructor(context: Context) {
 
         /**
          * getWifiApState 的取值。AOSP 与部分 ROM 编号不同，两套都认：
-         * AOSP：11 关着 / 12 正在关 / 13 开着 / 14 正在开 / 15 失败；
+         * AOSP：11 关着 / 12 正在开 / 13 开着 / 14 失败；
          * 另一套（部分 ROM）：1 关着 / 2 正在开 / 3 开着 / 4 失败。
-         * 14 是安卓 4.4 的「正在开」——之前漏了它，车主刚打开热点、应用马上来申请时会被当成没开。
+         *
+         * 2026-12-03 修正：之前把 14 当成「安卓 4.4 的正在开」放进过渡态，是错的——AOSP 4.4 里
+         * 14 就是 WIFI_AP_STATE_FAILED（0.3.3 成功版用的 WIFI_AP_STATE_FAILED=14 也是这个值）。
+         * 车机申请热点失败后状态停在 14，旧逻辑把它当「正在开」，等 2.5 秒后按「已开」复用，
+         * 结果发给手机一个根本没起来的热点，界面就卡在「等待手机连入热点」。现在 14 明确判失败。
          */
         private val AP_ENABLED_STATES = setOf(3, 13)
-        private val AP_TRANSITION_STATES = setOf(2, 12, 14)
+        private val AP_TRANSITION_STATES = setOf(2, 12)
+        private val AP_FAILED_STATES = setOf(4, 14)
+        /** AOSP：10 正在关 / 11 关着；另一套 ROM：1 关着。系统明确说关时，不许再按网卡地址猜「已开」。 */
+        private val AP_DISABLED_STATES = setOf(1, 10, 11)
+
+        /** 反射腿申请后轮询确认热点真起来的间隔与最长等待（对齐 0.3.3 成功版的 10 秒）。 */
+        private const val LEGACY_START_POLL_MS = 250L
+        private const val LEGACY_START_WAIT_MS = 10_000L
 
         /** 检测到热点处于「正在开/正在关」的过渡态时，最多等这么久再下结论，每 [AP_SETTLE_POLL_MS] 看一次。 */
         private const val AP_SETTLE_WAIT_MS = 2_500L
         private const val AP_SETTLE_POLL_MS = 250L
+
+        /**
+         * 反射腿申请热点前，若车机 WiFi 开着就先关掉它：老系统 WiFi 开着时开热点会静默失败。
+         * 最多等 [STATION_OFF_WAIT_MS] 让它关下去（每 [STATION_OFF_POLL_MS] 看一次），等不到也照旧申请。
+         * 特意短于状态机的 10 秒应答超时，配合「看门狗与申请在同一工作线程」，等待期间不会被判超时。
+         */
+        private const val STATION_OFF_WAIT_MS = 6_000L
+        private const val STATION_OFF_POLL_MS = 250L
 
         @Volatile
         private var instance: LocalHotspotOwner? = null

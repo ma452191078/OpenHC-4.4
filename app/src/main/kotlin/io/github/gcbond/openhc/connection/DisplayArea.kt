@@ -36,12 +36,21 @@ internal object DisplayArea {
     /**
      * 声明用的屏幕参数。
      *
-     * 优先用投屏视图实测到的尺寸：车机的底部栏是它自己的界面，系统报的导航栏高度（这里 48px）和真实占用
-     * （70px）对不上，只按系统值扣会差 22px，画面就左右各留一点黑边。投屏过一次以后这里就是准确值
-     * （存进 SharedPreferences，重启后仍然有效）。还没投屏过时退回「屏幕高度减导航栏」。
+     * 全屏开：直接用整块屏幕（投屏页会藏掉状态栏/导航栏铺满整屏），第一次连接就铺满，不留黑边。
+     * 全屏关：让出底部导航栏，优先用上次投屏视图实测到的尺寸——车机底部栏是它自己的界面，系统报的
+     * 导航栏高度（48px）和真实占用（70px）对不上，只按系统值扣会差 22px 导致左右留黑边；投过一次后
+     * 这里就是准确值（存 SharedPreferences，重启仍有效），没有实测值时才退回「屏幕高度减导航栏」。
      */
     fun screenFor(context: Context): ScreenSpec {
         val screen = DeviceInfo.screen(context)
+        // 全屏开：投屏页藏掉状态栏/导航栏铺满整块屏，声明给手机的画布也必须是整屏。
+        // 首次连接若退回「屏幕高减导航栏」会偏小，手机按偏小画布编码，车机全屏呈现就上下留黑边
+        // （投过一次、recordContentSize 记下真实尺寸后第二次才全屏——正是首次黑边的原因）。
+        // 全屏时直接按整屏声明，第一次连接就铺满，不依赖实测缓存。
+        if (activeFullScreen) {
+            return screen.copy(width = screen.width and 1.inv(), height = screen.height and 1.inv())
+        }
+        // 全屏关：让出底部导航栏，优先用上次投屏实测到的画面区域，和系统报的高度比更准。
         loadOnce(context)
         val width = contentWidth
         val height = contentHeight

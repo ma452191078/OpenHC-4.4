@@ -1386,7 +1386,9 @@ internal class HomeScreen(
             contentH * 0.62f
         }
         // 面板内边距 32 + 头部约 45 + 内容上距 16 + 按钮区(16+44) + 说明(10+18) + 底部提示行约 36。
-        return (panelH - 217f).coerceAtLeast(120f)
+        // 车机屏幕大、扫码距离远，二维码要尽量大：把扣项从 217 收紧到 180，并抬高保底到 210dp，
+        // 让高 DPI 车机（dp 空间小）也不至于把二维码挤成很小一块；面板本身可滚动兜底。
+        return (panelH - 180f).coerceAtLeast(210f)
     }
 }
 
