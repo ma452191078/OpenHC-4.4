@@ -46,3 +46,8 @@ identity/
 .trae-html-share-packages/
 car-apps/
 dist/
+
+# 反编译参考代码（华为/亿咖通专有）：不进仓库，仅本地对照
+hicar_ble_reference/
+decompiled/
+/tmp/
