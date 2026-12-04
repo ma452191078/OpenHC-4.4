@@ -107,6 +107,7 @@ internal class DeviceMessageHandler(
                 put("1014", d.codec)
                 d.gop?.let { put("1016", it) }
                 d.bitrate?.let { put("1017", it) }
+                d.codecConfigureFlag?.let { put("1020", it) }
             }
             put("2003", config.host.fullModel)
         })

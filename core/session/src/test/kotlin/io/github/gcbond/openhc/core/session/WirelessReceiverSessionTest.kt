@@ -317,15 +317,23 @@ class WirelessReceiverSessionTest {
         val d = Driver()
         d.start()
         d.btListening(WirelessChannel.BLUETOOTH_CONTROL, 0)
-        // 一直没有手机：建网的计时也不会开始。
-        assertNull(d.session.nextTickAtMillis)
-        assertEquals(emptyList(), d.tick(d.now + 3_600_000))
-        // 停掉时也没有要拆的网络（还没连上的那条蓝牙连接照常发关闭，平台当空操作）。
-        assertEquals(
-            listOf("rfcomm-close BLUETOOTH_CONTROL", "rfcomm-close BLUETOOTH_CONTROL.listener", "event Ended(本机停止)"),
-            d.stop(),
-        )
+        // 一直没有手机：建网的计时不会开始，到点的是配对就绪窗口（原厂广播窗口 120 秒）。
+        assertEquals(d.now + d.config.timeouts.pairingReadyMillis, d.session.nextTickAtMillis)
+        // 配对窗口到时结束会话，同样不碰车机的 WiFi。
+        assertTrue(d.tick(d.now + d.config.timeouts.pairingReadyMillis).any { it.startsWith("event Ended") })
         assertTrue(d.outputs.none { it is WirelessAction.StartWifiNetwork || it is WirelessAction.StopWifiNetwork })
+        assertTrue(d.session.isEnded)
+    }
+
+    @Test
+    fun pairingWindowIsCancelledWhenPhoneConnects() {
+        val d = Driver()
+        d.start()
+        d.btListening(WirelessChannel.BLUETOOTH_CONTROL, 0)
+        assertEquals(d.now + d.config.timeouts.pairingReadyMillis, d.session.nextTickAtMillis)
+        d.connectBluetooth()
+        // 手机连上来了：配对窗口的计时取消（假的 nearby 层不模拟握手计时，所以这里是 null 而不是握手截止时间）。
+        assertNull(d.session.nextTickAtMillis)
     }
 
     @Test

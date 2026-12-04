@@ -91,7 +91,7 @@ class DmsdpConfig(
 
     /**
      * 显示服务（服务类型 8）。尺寸会出现在两处：本机设备信息 101 的属性（屏幕 1012/1013、码流 1005/1006、
-     * DPI 1011、帧率 1015、编码 1014、可选 GOP 1016 与码率 1017），以及显示服务 102 的属性
+     * DPI 1011、帧率 1015、编码 1014、可选 GOP 1016 与码率 1017、可选编码配置标志 1020），以及显示服务 102 的属性
      * （缩放比例 4001、宽高 1009/1010）。没配置的可选项不发送。
      */
     class Display(
@@ -109,9 +109,16 @@ class DmsdpConfig(
         val videoHeight: Int = height,
         /** 视频编码：1 = H.264，2 = H.265。 */
         val codec: Int = CODEC_H264,
+        /** GOP（关键帧间隔，帧数）；原厂取值范围 30～600，null 不发送。 */
         val gop: Int? = null,
         /** 目标码率，bit/s。 */
         val bitrate: Int? = null,
+        /**
+         * 编码配置标志（属性 1020）：告诉手机码流的编码参数是否随流下发（1 = 随流带 SPS/PPS 配置）。
+         * 原厂 SDK 无条件发送、未配置时是 0，但实车抓包的设备信息 101 里没有这个属性，默认不发送；
+         * 需要对齐原厂时显式配置（手机按 1014 的编码类型准备解码器）。
+         */
+        val codecConfigureFlag: Int? = null,
     ) {
         init {
             for ((name, value) in listOf(
@@ -122,13 +129,18 @@ class DmsdpConfig(
             }
             require(!density.isNaN() && !density.isInfinite() && density > 0) { "density 必须是有限正数" }
             require(codec == CODEC_H264 || codec == CODEC_H265) { "codec 只能是 1（H.264）或 2（H.265）" }
-            require(gop == null || gop > 0) { "gop 必须是正整数" }
+            require(gop == null || gop in GOP_MIN..GOP_MAX) { "gop 必须在 $GOP_MIN～$GOP_MAX 之间" }
             require(bitrate == null || bitrate > 0) { "bitrate 必须是正整数" }
+            require(codecConfigureFlag == null || codecConfigureFlag >= 0) { "codecConfigureFlag 不能为负" }
         }
 
         companion object {
             const val CODEC_H264 = 1
             const val CODEC_H265 = 2
+
+            /** GOP 的合法范围（原厂取值）。 */
+            const val GOP_MIN = 30
+            const val GOP_MAX = 600
         }
     }
 

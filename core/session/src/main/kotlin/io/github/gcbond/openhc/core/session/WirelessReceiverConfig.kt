@@ -115,6 +115,8 @@ class WirelessReceiverConfig(
 
 /** 无线连接各步的超时（毫秒）。 */
 class WirelessTimeouts(
+    /** 配对就绪（二维码已显示、控制监听已开）之后等多久没有手机连上就结束会话（对齐原厂 120 秒广播窗口）。 */
+    val pairingReadyMillis: Long = 120_000,
     /** 认证子通道的端口回给手机之后，等手机连进来。超时就关监听、结束会话。 */
     val authChannelAcceptMillis: Long = 5_000,
     /** 一次认证的总时长，从认证子通道连上算起。 */
@@ -134,7 +136,7 @@ class WirelessTimeouts(
 ) {
     init {
         require(
-            authChannelAcceptMillis > 0 && authMillis > 0 && networkStartMillis > 0 && phoneJoinMillis > 0 &&
+            pairingReadyMillis > 0 && authChannelAcceptMillis > 0 && authMillis > 0 && networkStartMillis > 0 && phoneJoinMillis > 0 &&
                 reconnectAuthConnectMillis > 0 && reconnectAnswerMillis > 0 && reconnectConfirmMillis > 0,
         ) {
             "超时必须为正"

@@ -16,6 +16,13 @@ import javax.crypto.spec.SecretKeySpec
  * ```
  *
  * 三段密钥材料来自身份资产，长度必须相同且不少于 5 字节（移位按字节做，少于 5 字节时没有定义）。
+ *
+ * 交叉验证（对照反编译的华为 HiCar SDK 2.19.2，2026-12）：控制帧这层的密钥推导在华为侧位于系统服务
+ * `com.huawei.nearby`（NearbyService），SDK jar 里没有可对照的实现；SDK jar 里只有 socket 数据层的另一套封装
+ * （外层 TLV 57345(0xE001)，内含 57601 版本——非 0 拒解、57602 IV(16B)、57603 内容，AES/CBC/PKCS5，
+ * 密钥是认证下发的会话密钥）。这套封装属于 nearby socket 的安全层，已验证的线上抓包里没有出现，
+ * 本实现（DmsdpSession 的 AES-128-CTR 直接收发）与之是并行的两条路径，故不实现；若某版本手机开始
+ * 发 0xE001 封装，表现是设备会话收到的第一段数据 TLV 解析失败，到时再按上面的结构加一层解封。
  */
 internal class NearbyFrameCipher(keys: NearbyKeyMaterial) {
     private val derivedRoot: ByteArray

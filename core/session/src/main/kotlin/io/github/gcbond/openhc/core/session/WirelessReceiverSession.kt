@@ -142,6 +142,9 @@ class WirelessReceiverSession internal constructor(
     /** 手机已经连上 WiFi 上的控制端口：此后蓝牙连接被关掉是正常的。 */
     private var phoneOnWifi = false
 
+    /** 配对就绪（控制监听已开、二维码已显示）之后等手机连上的截止时间；手机连上或会话结束后清掉。 */
+    private var pairingDeadline: Long? = null
+
     private var authAcceptDeadline: Long? = null
     private var authDeadline: Long? = null
     private var networkDeadline: Long? = null
@@ -156,7 +159,7 @@ class WirelessReceiverSession internal constructor(
             if (ended) return null
             val handshake = nearby?.takeIf { control?.state == State.OPEN }?.nextTickAtMillis
             return listOfNotNull(
-                handshake, reconnectDeadline, authAcceptDeadline, authDeadline, networkDeadline, joinDeadline, wired?.nextTickAtMillis,
+                handshake, pairingDeadline, reconnectDeadline, authAcceptDeadline, authDeadline, networkDeadline, joinDeadline, wired?.nextTickAtMillis,
             ).minOrNull()
         }
 
@@ -205,7 +208,11 @@ class WirelessReceiverSession internal constructor(
         ep.state = State.OPEN
         ep.port = port
         when (ep) {
-            controlListener -> out.add(WirelessEvent.PairingReady(config.qrCode(pinCode), pinCode))
+            controlListener -> {
+                // 配对就绪开始计时：原厂广播窗口 120 秒，等不到手机就收摊，别把控制监听无限期挂着。
+                pairingDeadline = nowMillis + config.timeouts.pairingReadyMillis
+                out.add(WirelessEvent.PairingReady(config.qrCode(pinCode), pinCode))
+            }
             authListener -> onAuthListening(port, nowMillis, out)
         }
     }
@@ -222,6 +229,8 @@ class WirelessReceiverSession internal constructor(
         when (ep) {
             control -> {
                 out.add(WirelessEvent.PhoneBluetoothConnected(remote))
+                // 手机连上来了，配对窗口的计时结束。
+                pairingDeadline = null
                 // 控制通道的监听先不关：它一关，它占的 RFCOMM 通道号就空出来，接着开的认证子通道监听会分到同一个号。
                 // 手机和车机之间控制通道正占着这个号的连接，同一对设备同一个通道号不能再开第二条，手机连认证子通道必失败。
                 // 等认证子通道连上再一起关（监听本身只接受一条连接，开着也不会接第二部手机）。
@@ -382,6 +391,13 @@ class WirelessReceiverSession internal constructor(
         val n = nearby
         if (n != null && control?.state == State.OPEN) {
             handleBluetooth(call(WirelessStep.BLUETOOTH) { n.onTick(nowMillis) }, nowMillis, out)
+        }
+        if (due(pairingDeadline, nowMillis)) {
+            pairingDeadline = null
+            finish(
+                WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "配对就绪 ${config.timeouts.pairingReadyMillis / 1000} 秒内没有手机连上"),
+                nowMillis, out,
+            )
         }
         if (due(reconnectDeadline, nowMillis)) {
             finish(WirelessEndReason.ReconnectFailed(if (awaitingPhone) "手机上一直没确认" else "手机一直没回应"), nowMillis, out)
@@ -773,6 +789,7 @@ class WirelessReceiverSession internal constructor(
         wipeKey()
         pendingAuthRequests.clear()
         pendingDataChannel = null
+        pairingDeadline = null
         reconnectDeadline = null
         authAcceptDeadline = null
         authDeadline = null
