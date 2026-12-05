@@ -2,7 +2,6 @@ package io.github.gcbond.openhc.ui
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.graphics.Bitmap
@@ -13,9 +12,7 @@ import android.graphics.PorterDuffColorFilter
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.text.TextUtils
-import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -27,7 +24,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.connection.ConnectionUiState
@@ -235,11 +231,11 @@ private fun statusPill(context: Context): TextView =
 
 /**
  * 首页（按新设计图重做的深色三段式布局）：
- * 顶栏（logo + 名称 / 自动连接状态 + 设置）、连接方式选择（仅启用有线时）、连接主面板、底部页脚；
+ * 顶栏（logo + 名称 / 自动连接状态 + 设置）、连接方式选择（仅启用有线时）、连接主面板；
  * 宽度不够两栏时，整页纵向堆叠、可滚动。
  *
  * 「启用有线连接」关着（默认）时只构建/显示无线面板，与之前一致；打开后出现「无线 / 有线」选择条，
- * 有线面板沿用旧版有线卡的状态、连接码和按钮分支。开关在设置页，改动返回首页时生效。
+ * 有线面板沿用旧版有线卡的状态和按钮分支。开关在设置页，改动返回首页时生效。
  */
 @SuppressLint("ViewConstructor")
 internal class HomeScreen(
@@ -272,10 +268,6 @@ internal class HomeScreen(
     private lateinit var modeSelector: LinearLayout
     private lateinit var modeWireless: TextView
     private lateinit var modeWired: TextView
-    private lateinit var footerMode: TextView
-    private lateinit var footerVersion: TextView
-    private lateinit var footerBt: TextView
-    private lateinit var footerScreen: TextView
 
     /** 「启用有线连接」的当前值；设置页改过之后由 [refreshConnectionModes] 重读。 */
     private var wiredEnabled = false
@@ -305,7 +297,6 @@ internal class HomeScreen(
         val topBar = buildTopBar()
         wirelessPanel = buildPanel()
         wiredPanel = buildWiredPanel()
-        val footer = buildFooter()
 
         val column = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -338,9 +329,6 @@ internal class HomeScreen(
             column.addView(panelHost, matchWrap(12f))
         }
 
-        column.addView(footer, matchWrap(if (twoColumn) 12f else 18f))
-
-        refreshFooter()
         applyConnectionMode()
     }
 
@@ -423,7 +411,6 @@ internal class HomeScreen(
         wiredPanel.visibility = if (wired) View.VISIBLE else View.GONE
         styleModeSegment(modeWireless, selected = !wired)
         styleModeSegment(modeWired, selected = wired)
-        refreshFooter()
         if (wired) {
             lastWiredState?.let { renderWired(it) }
         } else {
@@ -622,91 +609,6 @@ internal class HomeScreen(
      * 顶栏右侧的「自动连接已开启/已关闭」状态胶囊：开关本身在「设置 → 无线」里，首页只做状态提示。
      */
 
-    /**
-     * 页脚遥测条（42dp，顶部 1px line 分隔，等宽 11.5sp dim）：
-     * 左「OpenHC 版本」；右「蓝牙 ON/OFF」+「屏幕 WxH@Hz」+ 当前模式（acc 色）。
-     * 只在 render/refreshFooter 时刷一次，不做持续刷新。
-     */
-    private fun buildFooter(): LinearLayout {
-        val wrap = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        wrap.addView(
-            View(context).apply { setBackgroundColor(Palette.Line) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1),
-        )
-        val row = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = context.dp(42f)
-            val py = context.dp(8f)
-            setPadding(0, py, 0, py)
-        }
-        footerVersion = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Palette.Dim)
-            typeface = Typeface.MONOSPACE
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        row.addView(footerVersion, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        footerBt = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Palette.Dim)
-            typeface = Typeface.MONOSPACE
-            maxLines = 1
-        }
-        row.addView(
-            footerBt,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = context.dp(18f)
-            },
-        )
-        footerScreen = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Palette.Dim)
-            typeface = Typeface.MONOSPACE
-            maxLines = 1
-        }
-        row.addView(
-            footerScreen,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = context.dp(18f)
-            },
-        )
-        footerMode = TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTextColor(Palette.Accent)
-            typeface = Typeface.MONOSPACE
-            maxLines = 1
-        }
-        row.addView(footerMode, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        wrap.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        return wrap
-    }
-
-    /** 遥测条真实数据：版本 / 蓝牙开关 / 屏幕分辨率与刷新率 / 当前模式（render 时顺手刷，不持续刷新）。 */
-    private fun refreshFooter() {
-        footerVersion.text = context.getString(R.string.home2_footer_version, BuildConfig.VERSION_NAME)
-        val btOn = BluetoothAdapter.getDefaultAdapter()?.isEnabled == true
-        footerBt.text = context.getString(
-            R.string.home2_telemetry_bt,
-            context.getString(if (btOn) R.string.home2_bt_on else R.string.home2_bt_off),
-        )
-        val display = (context as? Activity)?.windowManager?.defaultDisplay
-        val metrics = DisplayMetrics()
-        if (display != null) {
-            // 物理屏尺寸（含系统栏），API 17+ 可用，minSdk 19 满足。
-            display.getRealMetrics(metrics)
-        } else {
-            metrics.setTo(resources.displayMetrics)
-        }
-        val hz = display?.refreshRate ?: 60f
-        footerScreen.text = context.getString(
-            R.string.home2_telemetry_screen,
-            "${metrics.widthPixels}×${metrics.heightPixels}@${hz.toInt()}Hz",
-        )
-        footerMode.text = context.getString(R.string.home2_telemetry_mode, modeSummary(context))
-    }
-
     /** 无线面板内容签名（含「只用数据线」偏好，它决定空闲时要不要显示「已关闭」）。 */
     private fun wirelessSignature(state: WirelessUiState, wirelessOff: Boolean): String = buildString {
         append(state.phase).append('|').append(state.step).append('|').append(state.pinCode)
@@ -725,7 +627,6 @@ internal class HomeScreen(
      */
     fun renderWireless(state: WirelessUiState) {
         lastWirelessState = state
-        refreshFooter()
         // 有线面板显示时无线面板是 GONE，先不重建；切回无线时 applyConnectionMode 会用最后一次状态补渲染。
         if (wirelessPanel.visibility != View.VISIBLE) return
         val parts = wirelessParts
@@ -733,7 +634,7 @@ internal class HomeScreen(
         val phase = state.phase
         val wirelessOff = phase == WirelessPhase.IDLE && wirelessPreferences.wiredOnly
 
-        // 状态没变：跳过重建，只保留上面刷过的页脚/顶栏状态。
+        // 状态没变：跳过重建，保留已有面板内容。
         val sig = wirelessSignature(state, wirelessOff)
         if (sig == lastWirelessSig) return
         lastWirelessSig = sig
@@ -763,7 +664,7 @@ internal class HomeScreen(
     }
 
     /**
-     * 按有线状态刷新有线面板：空闲时给接线三步骤，其余给阶段大字、说明、首次配对的连接码、
+     * 按有线状态刷新有线面板：空闲时给接线三步骤，其余给阶段大字、说明、
      * 上次结束的原因和对应按钮（沿用旧版有线卡的分支）。有线没启用或面板没显示时只记状态。
      */
     fun renderWired(state: ConnectionUiState) {
@@ -802,9 +703,8 @@ internal class HomeScreen(
         setNote(parts, "")
     }
 
-    /** 有线实际连接过程：加载图标与主文本居中，连接码和手机操作提示继续保留。 */
+    /** 有线实际连接过程：加载图标与主文本居中，手机操作提示继续保留。 */
     private fun addWiredStatus(parts: PanelParts, state: ConnectionUiState, warning: Boolean) {
-        val slot = parts.body
         val projecting = state.phase == Phase.PROJECTING
         val title = when {
             projecting -> context.getString(R.string.home2_wireless_projecting)
@@ -822,15 +722,6 @@ internal class HomeScreen(
             },
             loading = !warning && !projecting,
         )
-        state.pinCode?.let { pin ->
-            val (box, gap) = pinSizes(context, panelInnerWidthPx(parts), pin.length)
-            slot.addView(
-                pinBoxes(context, pin, box, gap),
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = context.dp(16f)
-                },
-            )
-        }
         setNote(parts, "")
     }
 
@@ -871,7 +762,7 @@ internal class HomeScreen(
         setNote(parts, "")
     }
 
-    /** 等扫码：精确配对标题 + 白底二维码 + 必要连接码。 */
+    /** 等扫码：精确配对标题 + 白底二维码。 */
     private fun addScanContent(parts: PanelParts, state: WirelessUiState) {
         val slot = parts.body
         slot.addView(
@@ -886,12 +777,12 @@ internal class HomeScreen(
                 bottomMargin = context.dp(12f)
             },
         )
-        // 二维码 + 连接码一起放进可用空间（宽度按面板实际/估算，高度按面板可用高度倒推）。
+        // 二维码放进可用空间（宽度按面板实际/估算，高度按面板可用高度倒推）。
         val density = context.resources.displayMetrics.density
         val widthDp = panelInnerWidthPx(parts).toFloat() / density
         val heightDp = scanHeightBudgetDp(parts)
-        val pin = state.pinCode
-        val size = QrPinLayout.plan(widthDp, heightDp, pin?.length ?: 0, context.compactLayout())
+        // 数字连接码不在界面展示；PIN 仍包含在二维码内容中。
+        val size = QrPinLayout.plan(widthDp, heightDp, 0, context.compactLayout())
         val qrPx = context.dp(size.qr)
 
         val center = LinearLayout(context).apply {
@@ -899,7 +790,7 @@ internal class HomeScreen(
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(0, context.dp(QrPinLayout.QR_MARGIN), 0, context.dp(QrPinLayout.QR_MARGIN))
         }
-        // 白底圆角板 + 内边距：二维码留出安静区，扫码更稳；编码失败（内容超限等）就只给手输连接码。
+        // 白底圆角板 + 内边距：二维码留出安静区，扫码更稳。
         // 位图缓存：内容或尺寸没变复用同一张（RGB_565）；变了先 recycle 旧的再编码，避免反复分配。
         val qrContent = state.qrCode ?: ""
         val qrBitmap = if (qrContent == lastQrContent && qrPx == lastQrSize) {
@@ -930,14 +821,6 @@ internal class HomeScreen(
             center.addView(
                 plate,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-            )
-        }
-        if (pin != null && size.pinBox > 0f) {
-            center.addView(
-                pinBoxes(context, pin, context.dp(size.pinBox), context.dp(size.pinGap)),
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = context.dp(size.pinTop)
-                },
             )
         }
         slot.addView(center, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -979,16 +862,6 @@ internal class HomeScreen(
             )
         }
 
-        // 连接码：手机已经经蓝牙连上、认证还没完时还留着。
-        state.pinCode?.let { pin ->
-            val (box, gap) = pinSizes(context, panelInnerWidthPx(parts), pin.length)
-            slot.addView(
-                pinBoxes(context, pin, box, gap),
-                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = context.dp(16f)
-                },
-            )
-        }
         if (state.addressMismatch && phase != WirelessPhase.IDLE) {
             addStateCard(
                 slot,
@@ -1368,7 +1241,7 @@ internal class HomeScreen(
     }
 
     /**
-     * 扫码内容（二维码+连接码）的高度预算：按面板实际可用高度倒推，
+     * 扫码内容（二维码）的高度预算：按面板实际可用高度倒推，
      * 扣掉头部/按钮/说明/提示行等固定开销，保证底部提示不被挤出面板；
      * 布局前（高度还没测量）按整页结构估算。
      */
@@ -1380,8 +1253,8 @@ internal class HomeScreen(
         val panelH = if (parts.root.height > 0) {
             parts.root.height / density
         } else if (twoColumn) {
-            // 整页：上下留白 26 + 顶栏 64 + 中部上距 12 + 页脚(42+12)。
-            contentH - 156f
+            // 整页：上下留白 26 + 顶栏 64 + 中部上距 12。
+            contentH - 102f
         } else {
             contentH * 0.62f
         }
@@ -1389,20 +1262,6 @@ internal class HomeScreen(
         // 车机屏幕大、扫码距离远，二维码要尽量大：把扣项从 217 收紧到 180，并抬高保底到 210dp，
         // 让高 DPI 车机（dp 空间小）也不至于把二维码挤成很小一块；面板本身可滚动兜底。
         return (panelH - 180f).coerceAtLeast(210f)
-    }
-}
-
-/**
- * 当前模式一句话。有线没启用时恒为「无线」；启用后按「只用数据线连接」和自动连接偏好来。
- */
-internal fun modeSummary(context: Context): String {
-    if (!AppSettings(context).wiredEnabled) return context.getString(R.string.settings_nav_wireless)
-    if (Build.VERSION.SDK_INT < 19) return context.getString(R.string.home_mode_wired_only)
-    val preferences = WirelessPreferences(context)
-    return when {
-        preferences.wiredOnly -> context.getString(R.string.home_mode_wired_only)
-        preferences.connectOnBluetooth -> context.getString(R.string.home_mode_connect_on_bt)
-        else -> context.getString(R.string.home_mode_both)
     }
 }
 

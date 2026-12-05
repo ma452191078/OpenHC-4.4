@@ -9,9 +9,9 @@ import androidx.core.content.edit
 class AppSettings(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
-    /** 声明给手机的帧率；0 表示按屏幕刷新率。 */
+    /** 声明给手机的帧率；默认固定 30，0 表示按屏幕刷新率。 */
     var fps: Int
-        get() = prefs.getInt(KEY_FPS, 0).coerceAtLeast(0)
+        get() = prefs.getInt(KEY_FPS, DEFAULT_FPS).coerceAtLeast(0)
         set(value) = prefs.edit { putInt(KEY_FPS, value.coerceAtLeast(0)) }
 
     /** 用户手填的车机蓝牙地址（原样保存，用的时候再校验）；没填为 null。 */
@@ -52,6 +52,7 @@ class AppSettings(context: Context) {
 
     private companion object {
         const val FILE = "openhc-settings"
+        const val DEFAULT_FPS = 30
         const val KEY_FPS = "fps"
         const val KEY_MANUAL_BT = "manual_bluetooth_address"
         const val KEY_USB_ATTACH_ACCEPTED = "usb_attach_accepted"

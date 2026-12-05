@@ -53,7 +53,7 @@
     <string name="hint_waiting_projection">会话已建立，等待手机开始投屏…</string>
     <string name="hint_negotiating">正在协商投屏参数…</string>
     <string name="hint_pairing_wait">首次连接需要配对，正在生成连接码…</string>
-    <string name="hint_pairing">首次连接：请在手机上输入下面的连接码。</string>
+    <string name="hint_pairing">首次连接：请按手机提示完成配对。</string>
     <string name="hint_projecting">%1$d×%2$d · %3$d fps</string>
     <string name="hint_projecting_waiting_frame">%1$d×%2$d · %3$d fps，等待第一帧画面…</string>
     <string name="hint_projecting_no_touch">%1$d×%2$d · %3$d fps。手机未开放触摸，只能看画面。</string>
