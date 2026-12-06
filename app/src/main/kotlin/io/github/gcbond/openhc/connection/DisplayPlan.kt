@@ -4,8 +4,77 @@ import io.github.gcbond.openhc.core.session.DisplaySettings
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** 车机屏幕：实际像素（含状态栏、导航栏，投屏时全屏）、DPI，以及按刷新率算出的默认帧率。 */
+/** 车机屏幕：物理像素、DPI，以及按刷新率算出的默认帧率。投屏画布另按实际窗口区域裁剪。 */
 data class ScreenSpec(val width: Int, val height: Int, val densityDpi: Int, val autoFps: Int)
+
+/** 程序窗口或投屏视图的实际像素尺寸。 */
+data class WindowSize(val width: Int, val height: Int)
+
+/**
+ * 自动画布的尺寸选择（纯逻辑）。
+ *
+ * - 非全屏：普通最大化窗口直接用 DecorView 的实际尺寸（已排除系统导航栏）；若当前已经处于全屏，
+ *   则扣回导航栏或使用上次同模式的实测值。
+ * - 全屏：普通最大化窗口在隐藏导航栏后可达到物理屏幕大小；分屏/自由窗口的宽度小于物理屏时，
+ *   不能按整屏声明，必须使用窗口实际大小。
+ * - 同模式的上次投屏实测值优先于估算，兼容那些系统资源高度与车机真实底栏不一致的 ROM。
+ */
+object DisplaySizePolicy {
+    fun choose(
+        screen: ScreenSpec,
+        window: WindowSize?,
+        cached: WindowSize?,
+        fullScreen: Boolean,
+        navigationBarHeight: Int,
+        statusBarHeight: Int = 0,
+    ): WindowSize {
+        val screenWidth = even(screen.width)
+        val screenHeight = even(screen.height)
+        val actualWindow = window?.takeIf { it.width in 1..screen.width && it.height in 1..screen.height }
+        val bar = navigationBarHeight.coerceIn(0, (screen.height - 1).coerceAtLeast(0))
+
+        // 宽度没有占满物理屏，或高度差超出状态栏+导航栏：分屏、自由窗口、定制底栏等，
+        // 都按实际窗口处理，不能擅自补成整屏。
+        val systemBars = navigationBarHeight + statusBarHeight.coerceAtLeast(0)
+        if (actualWindow != null &&
+            (actualWindow.width < screenWidth || screenHeight - actualWindow.height > systemBars + 1)
+        ) {
+            return even(actualWindow)
+        }
+
+        if (actualWindow != null) {
+            if (fullScreen && actualWindow.height >= screenHeight) {
+                // 窗口已经进入全屏：当前尺寸就是最可靠的实际尺寸。
+                return even(actualWindow)
+            }
+            if (!fullScreen && actualWindow.height < screenHeight) {
+                // DecorView 的高度已排除导航栏；投屏只额外藏起状态栏，不能再扣一次导航栏。
+                return even(actualWindow)
+            }
+        }
+
+        // 窗口尚未布局，或当前系统栏状态与目标相反：可使用上次同模式投屏的真实视图尺寸。
+        // 但缓存必须属于同一种窗口形态：最大化时不能用分屏的窄宽度，非全屏也不能用整屏高度。
+        val lastProjection = cached?.takeIf { previous ->
+            previous.width in 1..screen.width && previous.height in 1..screen.height &&
+                previous.width >= screenWidth && (!fullScreen || previous.height <= screenHeight) &&
+                (fullScreen || previous.height < screenHeight)
+        }
+        if (lastProjection != null) return even(lastProjection)
+
+        return if (fullScreen) {
+            // 最大化窗口全屏后隐藏状态栏和导航栏，通常可达到物理屏大小。
+            WindowSize(screenWidth, screenHeight)
+        } else {
+            // 没有实测窗口时才按系统导航栏高度估算。
+            WindowSize(screenWidth, even((screen.height - bar).coerceAtLeast(1)))
+        }
+    }
+
+    private fun even(size: WindowSize): WindowSize = WindowSize(even(size.width), even(size.height))
+
+    private fun even(value: Int): Int = maxOf(2, value and 1.inv())
+}
 
 /** 设置里的分辨率选项。 */
 sealed class ResolutionChoice {

@@ -91,7 +91,7 @@ internal class PictureGroup(
 
     fun rebuild() {
         removeAllViews()
-        val screen = DisplayArea.screenFor(context)
+        val screen = DisplayArea.screenFor(context, settings.fullScreen)
         val group = SettingsGroup(context, context.getString(R.string.settings_group_picture))
 
         // 画面流畅度（帧率）：自动按屏幕刷新率，或固定 30/60。

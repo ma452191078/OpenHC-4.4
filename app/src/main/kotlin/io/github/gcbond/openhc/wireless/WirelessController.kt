@@ -779,16 +779,16 @@ class WirelessController(
             return blocked(kind, WirelessNotice.StartFailed("没有配对过的手机"), AutoHold.NO_PAIRED_PHONE)
         }
         val fullScreen = settings.fullScreen
+        io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
         val display = try {
             DisplayPlan.resolve(
-                io.github.gcbond.openhc.connection.DisplayArea.screenFor(app),
+                io.github.gcbond.openhc.connection.DisplayArea.screenFor(app, fullScreen),
                 io.github.gcbond.openhc.connection.ResolutionChoice.Auto,
                 settings.fps,
             )
         } catch (e: IllegalArgumentException) {
             return blocked(kind, WirelessNotice.StartFailed("屏幕参数不对：${e.message}"), AutoHold.START_FAILED)
         }
-        io.github.gcbond.openhc.connection.DisplayArea.activeFullScreen = fullScreen
         Log.i(TAG, "画布 ${display.width}x${display.height}（全屏${if (fullScreen) "开" else "关"}）")
         val clarity = ClarityPreferences(app).clarity
         val audioPreferences = AudioPreferences(app)

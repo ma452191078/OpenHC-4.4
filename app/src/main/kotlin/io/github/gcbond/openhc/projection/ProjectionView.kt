@@ -144,8 +144,8 @@ class ProjectionView @JvmOverloads constructor(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
-        // 记下投屏真实可用区域：下次连接按它声明画布，画面才正好铺满（系统报的导航栏高度不准）。
-        DisplayArea.recordContentSize(context, right - left, bottom - top)
+        // 记下投屏真实可用区域：下次连接按它声明画布。全屏与非全屏分开缓存，避免互相覆盖。
+        DisplayArea.recordContentSize(context, right - left, bottom - top, fullScreen)
         // 显示画面的 Surface 摆在等比缩放后的矩形里，触摸按同一个矩形换算。
         val viewport = viewportFor(right - left, bottom - top)
         if (viewport != null) surfaceView.layout(viewport.left, viewport.top, viewport.right, viewport.bottom)
@@ -206,8 +206,14 @@ class ProjectionView @JvmOverloads constructor(
         for (touch in touches) listener(touch)
     }
 
-    /** 「全屏显示」：false 时只藏状态栏、保留底部导航栏（见 [SystemBars.hide]）。在 [immersive] 之前设。 */
+    /** 「全屏显示」：false 时只藏状态栏、保留底部导航栏（见 [SystemBars.hide]）。 */
     var fullScreen: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            // 投屏页已挂载时设置也可能由状态刷新带入，立即重新应用系统栏，随后 onLayout 上报新尺寸。
+            if (isAttachedToWindow) hideSystemBars()
+        }
 
     private fun hideSystemBars() {
         val window = hostWindow() ?: return

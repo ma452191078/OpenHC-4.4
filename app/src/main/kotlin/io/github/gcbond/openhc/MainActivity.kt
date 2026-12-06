@@ -180,6 +180,14 @@ class MainActivity : Activity() {
         )
 
         setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // DecorView 是程序窗口的实际边界：普通模式已排除导航栏，分屏/自由窗口也可能小于物理屏。
+        // 布局变化（含系统栏显隐）时持续记录，作为下一次连接声明画布的依据。
+        window.decorView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                DisplayArea.recordWindowSize(right - left, bottom - top)
+            }
+        }
+        window.decorView.post { recordDecorWindowSize() }
         showScreen(Screen.HOME)
         // 首页只有无线面板，直接刷一次（4.4 以下没有无线调度，renderWireless 也不会被调到）。
         home.renderWireless(wirelessState)
@@ -282,7 +290,22 @@ class MainActivity : Activity() {
         super.onResume()
         // 记下导航栏的实测高度(给 DisplayArea 算投屏用)。原版用 ViewCompat.getRootWindowInsets
         // (安卓 5.0 起);4.4 上用真实高度与应用可用高度之差。
-        DisplayArea.measuredNavigationBarHeight = measureNavigationBarHeight()
+        val navigationBar = measureNavigationBarHeight()
+        // 全屏/沉浸状态下差值可能为 0，不能用它覆盖之前测得的有效高度。
+        if (navigationBar > 0) DisplayArea.measuredNavigationBarHeight = navigationBar
+        recordDecorWindowSize()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 分屏/自由窗口不一定触发 activity 重建；下一帧的 DecorView 才是新尺寸。
+        window.decorView.post { recordDecorWindowSize() }
+    }
+
+    /** 直接读 DecorView 的实际宽高；读取失败时保留上一次有效窗口尺寸。 */
+    private fun recordDecorWindowSize() {
+        val decor = window?.decorView ?: return
+        DisplayArea.recordWindowSize(decor.width, decor.height)
     }
 
     /** 4.4 fork:导航栏高度 = getRealMetrics 与 getMetrics 的高度差。 */

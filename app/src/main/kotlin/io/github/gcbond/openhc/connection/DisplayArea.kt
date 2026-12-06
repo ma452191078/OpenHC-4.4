@@ -2,77 +2,111 @@ package io.github.gcbond.openhc.connection
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.util.Log
 
 /**
- * 投屏画面区域：「全屏显示」开时是整块屏幕；关时保留系统底部导航栏，画面让出它的位置（比如车机装了常驻
- * 悬浮底栏，全屏时会被它挡住）。声明给手机的屏幕尺寸必须和画面区域一致，手机才按它编码、不拉伸。
+ * 投屏画面区域。声明给手机的画布必须接近投屏页的真实窗口大小：
+ * - 非全屏：保留系统导航栏，使用 DecorView/投屏视图的实际可用尺寸；
+ * - 全屏：隐藏状态栏和导航栏，普通最大化窗口可达到物理屏大小，分屏/自由窗口仍按实际窗口；
+ * - 两种模式分别缓存实测值，避免切换设置后把另一种模式的高度误用过来。
  */
 internal object DisplayArea {
+    private const val TAG = "OpenHC-Display"
     private const val PREFS = "openhc-display"
-    private const val KEY_WIDTH = "content_width"
-    private const val KEY_HEIGHT = "content_height"
 
-    /**
-     * 这次连接开始时用的全屏设置。投屏页按它藏栏，保证画面区域和这次声明给手机的尺寸一致：
-     * 连接中途改设置不影响本次（手机中途不理会尺寸变化）。
-     */
+    /** 旧版本只有一份缓存；只把它作为非全屏的历史值，避免全屏首次连接误用偏小高度。 */
+    private const val KEY_LEGACY_WIDTH = "content_width"
+    private const val KEY_LEGACY_HEIGHT = "content_height"
+    private const val KEY_FULL_WIDTH = "full_content_width"
+    private const val KEY_FULL_HEIGHT = "full_content_height"
+    private const val KEY_WINDOWED_WIDTH = "windowed_content_width"
+    private const val KEY_WINDOWED_HEIGHT = "windowed_content_height"
+    private const val KEY_SCREEN_WIDTH = "screen_width"
+    private const val KEY_SCREEN_HEIGHT = "screen_height"
+
+    /** 本次连接及投屏页使用的全屏设置。 */
     @Volatile
     var activeFullScreen: Boolean = true
 
-    /** 实测的底部导航栏高度（像素，不管它此刻显不显示）；0 表示还没测到。由界面拿到窗口插入量时记下。 */
+    /** 实测的底部导航栏高度（像素）；0 表示尚未测到，最后退回系统资源值。 */
     @Volatile
     var measuredNavigationBarHeight: Int = 0
 
-    /** 投屏视图上一次的真实尺寸（像素）；0 表示还没投屏过。见 [recordContentSize]。 */
+    /** 当前 DecorView 的实际尺寸（像素），由 Activity 在布局变化时更新。 */
     @Volatile
-    private var contentWidth: Int = 0
+    private var currentWindow: WindowSize? = null
 
     @Volatile
-    private var contentHeight: Int = 0
+    private var fullContent: WindowSize? = null
+
+    @Volatile
+    private var windowedContent: WindowSize? = null
+
+    @Volatile
+    private var cachedScreenSize: WindowSize? = null
 
     @Volatile
     private var loaded: Boolean = false
 
-    /**
-     * 声明用的屏幕参数。
-     *
-     * 全屏开：直接用整块屏幕（投屏页会藏掉状态栏/导航栏铺满整屏），第一次连接就铺满，不留黑边。
-     * 全屏关：让出底部导航栏，优先用上次投屏视图实测到的尺寸——车机底部栏是它自己的界面，系统报的
-     * 导航栏高度（48px）和真实占用（70px）对不上，只按系统值扣会差 22px 导致左右留黑边；投过一次后
-     * 这里就是准确值（存 SharedPreferences，重启仍有效），没有实测值时才退回「屏幕高度减导航栏」。
-     */
-    fun screenFor(context: Context): ScreenSpec {
-        val screen = DeviceInfo.screen(context)
-        // 全屏开：投屏页藏掉状态栏/导航栏铺满整块屏，声明给手机的画布也必须是整屏。
-        // 首次连接若退回「屏幕高减导航栏」会偏小，手机按偏小画布编码，车机全屏呈现就上下留黑边
-        // （投过一次、recordContentSize 记下真实尺寸后第二次才全屏——正是首次黑边的原因）。
-        // 全屏时直接按整屏声明，第一次连接就铺满，不依赖实测缓存。
-        if (activeFullScreen) {
-            return screen.copy(width = screen.width and 1.inv(), height = screen.height and 1.inv())
-        }
-        // 全屏关：让出底部导航栏，优先用上次投屏实测到的画面区域，和系统报的高度比更准。
-        loadOnce(context)
-        val width = contentWidth
-        val height = contentHeight
-        if (width in 1..screen.width && height in 1..screen.height) {
-            return screen.copy(width = width and 1.inv(), height = height and 1.inv())
-        }
-        val bar = navigationBarHeight(context)
-        if (bar <= 0) return screen
-        return screen.copy(height = (screen.height - bar).coerceAtLeast(1) and 1.inv())
+    /** 当前程序窗口的实际大小；只接受正数，旧/新 Activity 切换时直接覆盖。 */
+    fun recordWindowSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val next = WindowSize(width, height)
+        if (currentWindow != next) Log.i(TAG, "程序窗口实际尺寸：${width}x$height")
+        currentWindow = next
     }
 
-    /** 记下投屏视图的真实尺寸（投屏页布局完成时调用）。尺寸变了才写盘。 */
-    fun recordContentSize(context: Context, width: Int, height: Int) {
+    /** 按本次全屏设置选择要声明的屏幕参数。 */
+    fun screenFor(context: Context, fullScreen: Boolean = activeFullScreen): ScreenSpec {
+        loadOnce(context)
+        val screen = DeviceInfo.screen(context)
+        // 自动连接可能早于 DecorView 第一次布局：getMetrics 的可用区域作为兜底，后续以 View 实测为准。
+        val window = currentWindow ?: DeviceInfo.windowSize(context)
+        // 历史尺寸只对同一物理分辨率有效；改过分辨率后重新实测，不能沿用旧画布。
+        val cachedScreen = cachedScreenSize
+        val cacheMatchesScreen = cachedScreen == null || cachedScreen == WindowSize(screen.width, screen.height)
+        val cached = if (!cacheMatchesScreen) null else if (fullScreen) fullContent else windowedContent
+        val size = DisplaySizePolicy.choose(
+            screen = screen,
+            window = window,
+            cached = cached,
+            fullScreen = fullScreen,
+            navigationBarHeight = navigationBarHeight(context),
+            statusBarHeight = statusBarHeight(context),
+        )
+        Log.i(
+            TAG,
+            "画布区域 ${size.width}x${size.height}（全屏=$fullScreen，物理屏=${screen.width}x${screen.height}，" +
+                "当前窗口=${window?.let { "${it.width}x${it.height}" } ?: "未知"}" +
+                    "（View 实测=${currentWindow?.let { "是" } ?: "否"}），" +
+                "上次同模式实测=${cached?.let { "${it.width}x${it.height}" } ?: "无"}）",
+        )
+        return screen.copy(width = size.width, height = size.height)
+    }
+
+    /** 投屏视图布局完成时记录真实尺寸；全屏与非全屏分开保存。 */
+    fun recordContentSize(context: Context, width: Int, height: Int, fullScreen: Boolean = activeFullScreen) {
         if (width <= 0 || height <= 0) return
-        if (width == contentWidth && height == contentHeight) return
-        contentWidth = width
-        contentHeight = height
+        val screen = DeviceInfo.screen(context)
+        val physicalSize = WindowSize(screen.width, screen.height)
+        val samePhysicalScreen = cachedScreenSize == physicalSize
+        cachedScreenSize = physicalSize
+        val next = WindowSize(width, height)
+        val previous = if (fullScreen) fullContent else windowedContent
+        if (previous == next && samePhysicalScreen) return
+        if (fullScreen) fullContent = next else windowedContent = next
+        Log.i(TAG, "投屏视图实际尺寸：${width}x$height（全屏=$fullScreen）")
         try {
-            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putInt(KEY_WIDTH, width).putInt(KEY_HEIGHT, height).apply()
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().apply {
+                putInt(KEY_SCREEN_WIDTH, screen.width).putInt(KEY_SCREEN_HEIGHT, screen.height)
+                if (fullScreen) {
+                    putInt(KEY_FULL_WIDTH, width).putInt(KEY_FULL_HEIGHT, height)
+                } else {
+                    putInt(KEY_WINDOWED_WIDTH, width).putInt(KEY_WINDOWED_HEIGHT, height)
+                }
+            }.apply()
         } catch (e: RuntimeException) {
-            // 存不下就只在本次进程里有效。
+            // 存不下就只在本次进程内有效。
         }
     }
 
@@ -81,18 +115,33 @@ internal object DisplayArea {
         loaded = true
         try {
             val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            contentWidth = prefs.getInt(KEY_WIDTH, 0)
-            contentHeight = prefs.getInt(KEY_HEIGHT, 0)
+            fullContent = readSize(prefs, KEY_FULL_WIDTH, KEY_FULL_HEIGHT)
+            windowedContent = readSize(prefs, KEY_WINDOWED_WIDTH, KEY_WINDOWED_HEIGHT)
+                ?: readSize(prefs, KEY_LEGACY_WIDTH, KEY_LEGACY_HEIGHT)
+            cachedScreenSize = readSize(prefs, KEY_SCREEN_WIDTH, KEY_SCREEN_HEIGHT)
         } catch (e: RuntimeException) {
-            // 读不到就按没投屏过处理。
+            // 读不到就按没有历史实测值处理。
         }
     }
 
+    private fun readSize(prefs: android.content.SharedPreferences, widthKey: String, heightKey: String): WindowSize? {
+        val width = prefs.getInt(widthKey, 0)
+        val height = prefs.getInt(heightKey, 0)
+        return if (width > 0 && height > 0) WindowSize(width, height) else null
+    }
+
     /** 底部导航栏高度：优先用实测值，没有就用系统资源里的默认高度，再没有就是 0。 */
+    fun navigationBarHeight(context: Context): Int = systemDimen(context, "navigation_bar_height")
+
+    /** 状态栏高度只用于辨别正常系统栏占位与分屏/自由窗口的大幅尺寸变化。 */
+    private fun statusBarHeight(context: Context): Int = systemDimen(context, "status_bar_height")
+
     @SuppressLint("DiscouragedApi", "InternalInsetResource")
-    fun navigationBarHeight(context: Context): Int {
-        measuredNavigationBarHeight.takeIf { it > 0 }?.let { return it }
-        val id = context.resources.getIdentifier("navigation_bar_height", "dimen", "android")
+    private fun systemDimen(context: Context, name: String): Int {
+        if (name == "navigation_bar_height") {
+            measuredNavigationBarHeight.takeIf { it > 0 }?.let { return it }
+        }
+        val id = context.resources.getIdentifier(name, "dimen", "android")
         return if (id != 0) context.resources.getDimensionPixelSize(id) else 0
     }
 }

@@ -98,6 +98,23 @@ internal object DeviceInfo {
         }
     }
 
+    /**
+     * 当前程序可用区域的尺寸。首次 DecorView 尚未完成布局时，DisplayMetrics 也能给出
+     * 排除状态栏/导航栏后的大小；分屏等窗口形态仍以 DecorView 后续上报的实际尺寸为准。
+     */
+    fun windowSize(context: Context): WindowSize? {
+        val display = (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
+            ?.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display.getMetrics(metrics)
+        return if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+            WindowSize(metrics.widthPixels, metrics.heightPixels)
+        } else {
+            null
+        }
+    }
+
     /** 默认屏幕（车机主屏）的实际像素、DPI 和按刷新率算出的帧率。 */
     fun screen(context: Context): ScreenSpec {
         val display = (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)?.getDisplay(Display.DEFAULT_DISPLAY)

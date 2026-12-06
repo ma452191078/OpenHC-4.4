@@ -70,6 +70,84 @@ class DisplayPlanTest {
     }
 
     @Test
+    fun windowSizePolicyUsesDecorWindowForWindowedProjection() {
+        val emulator = ScreenSpec(1280, 800, 160, 30)
+        val window = WindowSize(1280, 752)
+        assertEquals(
+            WindowSize(1280, 752),
+            DisplaySizePolicy.choose(emulator, window, null, fullScreen = false, navigationBarHeight = 48, statusBarHeight = 25),
+        )
+        // 全屏只是额外隐藏导航栏；普通最大化窗口此时可达到物理屏高度。
+        assertEquals(
+            WindowSize(1280, 800),
+            DisplaySizePolicy.choose(emulator, window, null, fullScreen = true, navigationBarHeight = 48, statusBarHeight = 25),
+        )
+    }
+
+    @Test
+    fun windowSizePolicyKeepsSplitAndFreeWindowsAtTheirActualSize() {
+        val emulator = ScreenSpec(1280, 800, 160, 30)
+        val split = WindowSize(960, 600)
+        for (fullScreen in listOf(false, true)) {
+            assertEquals(
+                split,
+                DisplaySizePolicy.choose(emulator, split, WindowSize(1280, 800), fullScreen, 48, 25),
+                "fullScreen=$fullScreen",
+            )
+        }
+        val shortWindow = WindowSize(1280, 600)
+        assertEquals(
+            shortWindow,
+            DisplaySizePolicy.choose(emulator, shortWindow, null, fullScreen = true, navigationBarHeight = 48, statusBarHeight = 25),
+        )
+    }
+
+    @Test
+    fun windowSizePolicyUsesSameModeCacheOnlyWhenAppropriate() {
+        val emulator = ScreenSpec(1280, 800, 160, 30)
+        val fullCache = WindowSize(1280, 800)
+        val windowedCache = WindowSize(1280, 730)
+        // 当前已是全屏，下次却选非全屏：不能沿用当前 800 高，使用上次非全屏实测值。
+        assertEquals(
+            windowedCache,
+            DisplaySizePolicy.choose(emulator, fullCache, windowedCache, false, 48, 25),
+        )
+        // 当前保留导航栏，下次选全屏：使用上次全屏实测值，而不是把 752 直接当成全屏画布。
+        assertEquals(
+            fullCache,
+            DisplaySizePolicy.choose(emulator, WindowSize(1280, 752), fullCache, true, 48, 25),
+        )
+    }
+
+    @Test
+    fun windowSizePolicyRejectsCacheFromAnotherWindowForm() {
+        val emulator = ScreenSpec(1280, 800, 160, 30)
+        // 上次分屏的窄窗口不能用于现在的最大化全屏。
+        assertEquals(
+            WindowSize(1280, 800),
+            DisplaySizePolicy.choose(emulator, null, WindowSize(960, 600), true, 48, 25),
+        )
+        // 上次全屏高度不能用于现在的非全屏。
+        assertEquals(
+            WindowSize(1280, 752),
+            DisplaySizePolicy.choose(emulator, null, WindowSize(1280, 800), false, 48, 25),
+        )
+    }
+
+    @Test
+    fun windowSizePolicyWithoutWindowUsesPhysicalScreenOrNavigationFallback() {
+        val emulator = ScreenSpec(1280, 800, 160, 30)
+        assertEquals(
+            WindowSize(1280, 800),
+            DisplaySizePolicy.choose(emulator, null, null, true, 48, 25),
+        )
+        assertEquals(
+            WindowSize(1280, 752),
+            DisplaySizePolicy.choose(emulator, null, null, false, 48, 25),
+        )
+    }
+
+    @Test
     fun resolutionSettingRoundTrips() {
         assertEquals(ResolutionChoice.Auto, ResolutionChoice.parse(null))
         assertEquals(ResolutionChoice.Auto, ResolutionChoice.parse(ResolutionChoice.Auto.toString()))
