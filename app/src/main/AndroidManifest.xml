@@ -83,6 +83,8 @@
         <intent>
             <action android:name="android.intent.action.BYD_APPSTARTMANAGEMENT" />
         </intent>
+        <!-- 用于识别带 ECARX 仪表盘/方向盘策略的车机，只查询包是否存在。 -->
+        <package android:name="com.ecarx.dim_interaction" />
     </queries>
 
     <!-- 4.4 fork：Material 主题 API 21+，安卓 4.4 只有 Holo。 -->

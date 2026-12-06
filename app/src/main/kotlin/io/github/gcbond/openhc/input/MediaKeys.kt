@@ -4,10 +4,13 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.session.SessionAction
 import io.github.gcbond.openhc.core.session.SessionOutput
@@ -44,6 +47,8 @@ object MediaKeys {
     private var target: Target? = null
     private var session: MediaKeySession? = null
     private var mediaButtonReceiver: BroadcastReceiver? = null
+    private var ecarxChecked = false
+    private var ecarxDevice = false
 
     /** 这次连接可以发键了（手机选回了按键事件、接受了 PLAY）。 */
     fun ready(context: Context, target: Target) {
@@ -164,57 +169,55 @@ object MediaKeys {
     }
 
     /**
-     * 按键转发的两条路都在这里开关：
-     * - 亿咖通车机（帝豪等）的方向盘键被系统按键策略吃掉，不会派发到窗口，也不会进 MediaSession；
-     *   但系统会把它包装成 android.intent.action.MEDIA_BUTTON 有序广播。用一个高优先级接收器截住，
-     *   把自定义键码映射成标准的上一首 / 下一首发给手机（安卓 4.x 也有效）。
+     * 按键转发的三条路都在这里开关：
+     * - 前台窗口和 MediaSession 处理标准媒体键，所有车型行为不变。
+     * - 只有识别为 ECARX/吉利相关系统的车机，才额外注册 MEDIA_BUTTON 接收器。部分帝豪方向盘键被系统
+     *   按键策略吃掉，但会以自定义键码的有序广播发出；其他车型不注册高优先级接收器，避免误吞媒体键。
      * - MediaSession 只在 API 21+ 且我们替手机拿着媒体焦点时存在，处理标准媒体键、不在前台的情况。
      */
     private fun updateSession(why: String) {
         val current = target
         val keysReady = current != null && current.keysReady
 
-        if (keysReady && mediaButtonReceiver == null) {
+        if (keysReady && mediaButtonReceiver == null && isEcarxDevice()) {
             val context = appContext
             if (context != null) {
                 val receiver = object : BroadcastReceiver() {
                     override fun onReceive(context: Context, intent: Intent) {
-                        if (onMediaButtonBroadcast(intent)) abortBroadcast()
+                        if (isOrderedBroadcast && onMediaButtonBroadcast(intent)) abortBroadcast()
                     }
                 }
                 val filter = IntentFilter(Intent.ACTION_MEDIA_BUTTON)
                 filter.priority = MEDIA_BUTTON_PRIORITY
                 try {
-                    context.registerReceiver(receiver, filter)
+                    // 只接收系统广播；targetSdk 34 起动态注册必须明确导出标志。
+                    ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
                     mediaButtonReceiver = receiver
-                    Log.i(TAG, "注册车机方向盘键广播接收器（$why）：优先级 $MEDIA_BUTTON_PRIORITY，拦截自定义媒体键")
+                    Log.i(TAG, "已注册 ECARX 方向盘自定义键广播（$why）：优先级 $MEDIA_BUTTON_PRIORITY")
                 } catch (e: Exception) {
-                    Log.w(TAG, "注册方向盘键广播接收器失败（${e.javaClass.simpleName}：${e.message}）")
+                    Log.w(TAG, "注册 ECARX 方向盘键广播接收器失败（${e.javaClass.simpleName}：${e.message}）")
                 }
             }
-        } else if (!keysReady && mediaButtonReceiver != null) {
+        } else if ((!keysReady || !ecarxDevice) && mediaButtonReceiver != null) {
             try {
                 mediaButtonReceiver?.let { appContext?.unregisterReceiver(it) }
             } catch (e: Exception) {
                 Log.w(TAG, "注销方向盘键广播接收器失败（${e.javaClass.simpleName}：${e.message}）")
             }
             mediaButtonReceiver = null
-            Log.i(TAG, "注销车机方向盘键广播接收器（$why）：方向盘键交还车机")
+            Log.i(TAG, "注销 ECARX 方向盘键广播接收器（$why）：方向盘键交还车机")
         }
 
         val want = keysReady && current?.mediaFocus == true
         val open = session
         if (want && open == null) {
             val context = appContext ?: return
-            // MediaSession 是 API 21 才有；安卓 4.1～4.4 上不建会话，标准媒体键靠上面的广播接收器补。
-            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.LOLLIPOP) {
-                Log.i(TAG, "安卓 5.0 以前没有媒体会话，标准媒体键由 MEDIA_BUTTON 广播接收器处理")
-                return
-            }
+            // MediaSession 是 API 21 才有；安卓 4.4 上没有它，前台窗口仍可处理标准媒体键。
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
             session = try {
                 MediaKeySession(context, SESSION_TAG, SessionListener)
             } catch (e: RuntimeException) {
-                Log.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能靠广播接收器转键")
+                Log.w(TAG, "建媒体按钮会话失败（${e.javaClass.simpleName}：${e.message}），只能在投屏页前台时转键")
                 null
             }
             if (session != null) Log.i(TAG, "建媒体按钮会话（$why）：不在前台时按方向盘也转给手机")
@@ -225,17 +228,57 @@ object MediaKeys {
         }
     }
 
-    /** 车机自定义 MEDIA_BUTTON 广播：返回 true 表示已转给手机、调用方要 abortBroadcast。 */
+    /** 机型只识别一次；包存在作为 Build 字段被 ROM 改写时的兜底，不绑定具体车型年份。 */
+    private fun isEcarxDevice(): Boolean {
+        appContext?.let { context ->
+            if (!ecarxChecked) {
+                val byBuild = MediaKeyForwarder.isEcarxDevice(
+                    Build.MANUFACTURER, Build.BRAND, Build.MODEL, Build.DEVICE,
+                    Build.PRODUCT, Build.HARDWARE, Build.BOARD, Build.DISPLAY, Build.FINGERPRINT,
+                )
+                val byService = try {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(ECARX_SERVICE_PACKAGE, 0)
+                    true
+                } catch (_: PackageManager.NameNotFoundException) {
+                    false
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "查询 ECARX 系统服务包失败：${e.javaClass.simpleName}：${e.message}")
+                    false
+                }
+                ecarxDevice = byBuild || byService
+                ecarxChecked = true
+                Log.i(
+                    TAG,
+                    "ECARX 方向盘键适配：${if (ecarxDevice) "启用" else "不启用"}" +
+                        "（机型特征=$byBuild，系统服务包=$byService；${Build.MANUFACTURER} / ${Build.BRAND} / " +
+                        "${Build.MODEL} / ${Build.DEVICE} / ${Build.HARDWARE}）",
+                )
+            }
+        }
+        return ecarxDevice
+    }
+
+    /** 只处理 ECARX 自定义键码，其他事件立刻放行；翻译为标准键后复用完整的按下/抬起状态机。 */
     private fun onMediaButtonBroadcast(intent: Intent): Boolean {
         @Suppress("DEPRECATION")
         val event = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? KeyEvent ?: return false
-        val command = MediaKeyForwarder.commandForEcarx(event.keyCode) ?: return false
-        val result = forwarder.onCommand(command)
+        val standardKeyCode = MediaKeyForwarder.standardKeyForEcarx(event.keyCode) ?: return false
+        val down = when (event.action) {
+            KeyEvent.ACTION_DOWN -> true
+            KeyEvent.ACTION_UP -> false
+            else -> return false
+        }
+        val result = forwarder.onKey(standardKeyCode, down, event.repeatCount, event.eventTime)
         if (!result.handled) {
-            Log.i(TAG, "收到车机 ${MediaKeyForwarder.label(event.keyCode)} 广播，但${result.note}（不拦截）")
+            Log.i(TAG, "收到 ECARX ${MediaKeyForwarder.label(event.keyCode)} 广播，但${result.note}（不拦截）")
             return false
         }
-        Log.i(TAG, "收到车机 ${MediaKeyForwarder.label(event.keyCode)} 广播（来自 MEDIA_BUTTON）：${result.note}，拦截后转给手机")
+        Log.i(
+            TAG,
+            "收到 ECARX ${MediaKeyForwarder.label(event.keyCode)} ${if (down) "按下" else "抬起"}：" +
+                "${result.note}，转给手机",
+        )
         deliver(result)
         return true
     }
@@ -256,4 +299,5 @@ object MediaKeys {
 
     /** 系统 AudioService 的 MEDIA_BUTTON 接收器优先级是 1000；用 2000 保证先拿到车机自定义键。 */
     private const val MEDIA_BUTTON_PRIORITY = 2000
+    private const val ECARX_SERVICE_PACKAGE = "com.ecarx.dim_interaction"
 }

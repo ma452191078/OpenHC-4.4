@@ -108,4 +108,25 @@ class MediaKeyForwarderTest {
         assertEquals("上一首(88)", MediaKeyForwarder.label(88))
         assertEquals("播放暂停(85)", MediaKeyForwarder.label(85))
     }
+
+    @Test
+    fun ecarxCustomKeysTranslateToStandardTrackKeys() {
+        assertEquals(87, MediaKeyForwarder.standardKeyForEcarx(0xe1))
+        assertEquals(88, MediaKeyForwarder.standardKeyForEcarx(0xe2))
+        assertEquals(87, MediaKeyForwarder.standardKeyForEcarx(0xfe))
+        assertEquals(88, MediaKeyForwarder.standardKeyForEcarx(0xfd))
+        for (code in listOf(85, 87, 88, 4, 24, 0xe0, 0xfc)) {
+            assertEquals(null, MediaKeyForwarder.standardKeyForEcarx(code), "键码 $code 不应被定制接收器拦截")
+        }
+    }
+
+    @Test
+    fun ecarxDetectionIsSpecificEnoughForOtherGeelyDevices() {
+        assertTrue(MediaKeyForwarder.isEcarxDevice("ECARX", "Geely", "CS11", "unknown"))
+        assertTrue(MediaKeyForwarder.isEcarxDevice("Geely", "unknown", "2019 帝豪"))
+        assertTrue(MediaKeyForwarder.isEcarxDevice("Geely", "NL3", "unknown"))
+        assertFalse(MediaKeyForwarder.isEcarxDevice("Geely", "unknown", "generic", "unknown"))
+        assertFalse(MediaKeyForwarder.isEcarxDevice("Meizu", "m5", "MX4"))
+        assertFalse(MediaKeyForwarder.isEcarxDevice(null, null, null))
+    }
 }

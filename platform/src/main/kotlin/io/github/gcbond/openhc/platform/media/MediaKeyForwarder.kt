@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.platform.media
 
 import io.github.gcbond.openhc.core.hisight.HiSightInput
+import java.util.Locale
 
 /**
  * 车机媒体键（方向盘、媒体按钮）→ 发给手机的按键。纯逻辑，不引用安卓类，可在电脑上测。
@@ -106,11 +107,27 @@ class MediaKeyForwarder {
         const val KEYCODE_ECARX_MEDIA_NEXT = 0xfe // ECARX_MEDIA_NEXT（面板媒体键）
         const val KEYCODE_ECARX_MEDIA_PREVIOUS = 0xfd // ECARX_MEDIA_PREVIOUS
 
-        /** 车机自定义键码 → 标准播放控制命令；不是这些键就返回 null。 */
-        fun commandForEcarx(keyCode: Int): Command? = when (keyCode) {
-            KEYCODE_ECARX_WMEDIA_NEXT, KEYCODE_ECARX_MEDIA_NEXT -> Command.NEXT
-            KEYCODE_ECARX_WMEDIA_PREVIOUS, KEYCODE_ECARX_MEDIA_PREVIOUS -> Command.PREVIOUS
+        /** 仅 ECARX 系统广播里出现的自定义键码 → 标准上一首/下一首；不是这些键就返回 null。 */
+        fun standardKeyForEcarx(keyCode: Int): Int? = when (keyCode) {
+            KEYCODE_ECARX_WMEDIA_NEXT, KEYCODE_ECARX_MEDIA_NEXT -> KEYCODE_MEDIA_NEXT
+            KEYCODE_ECARX_WMEDIA_PREVIOUS, KEYCODE_ECARX_MEDIA_PREVIOUS -> KEYCODE_MEDIA_PREVIOUS
             else -> null
+        }
+
+        /**
+         * 只用于决定是否启用 ECARX 定制媒体广播，不影响其他车型的标准媒体键。
+         * 显式要求命中 ECARX/CS11/帝豪等特征，避免把「geely」这一宽泛品牌词单独当成识别依据。
+         */
+        fun isEcarxDevice(vararg properties: String?): Boolean {
+            val values = properties.filterNotNull().map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }
+            if (values.any { value ->
+                    listOf("ecarx", "ecarat", "cs11", "emgrand", "emgrande", "帝豪").any { it in value }
+                }
+            ) return true
+            val geely = values.any { "geely" in it }
+            return geely && values.any { value ->
+                listOf("nl3", "nl4", "fy11", "vx11", "sx11", "binyue", "boyue").any { it in value }
+            }
         }
 
         /** 转给手机的媒体键（安卓键码）。 */
