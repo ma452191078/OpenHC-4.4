@@ -781,9 +781,9 @@ internal class HomeScreen(
         val density = context.resources.displayMetrics.density
         val widthDp = panelInnerWidthPx(parts).toFloat() / density
         val heightDp = scanHeightBudgetDp(parts)
-        // 数字连接码不在界面展示；PIN 仍包含在二维码内容中。
-        val size = QrPinLayout.plan(widthDp, heightDp, 0, context.compactLayout())
-        val qrPx = context.dp(size.qr)
+        // 数字连接码不单独展示；PIN 仍包含在二维码内容中。
+        val qrDp = QrPinLayout.plan(widthDp, heightDp)
+        val qrPx = context.dp(qrDp)
 
         val center = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL

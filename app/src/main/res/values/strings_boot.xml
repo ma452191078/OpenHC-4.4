@@ -37,7 +37,7 @@
     <string name="settings_boot_silent_needs_boot">要先打开上面的「开机自动打开 OpenHC」。</string>
     <string name="settings_boot_silent_needs_vpn">有线尚未同意 VPN 授权：请在首页点一次「开始」并同意；在那之前开机照常打开首页。</string>
     <string name="settings_boot_silent_needs_notifications">没有通知权限，后台等待时看不到常驻通知。点这里去开。</string>
-    <string name="settings_boot_silent_wired">开机后不显示首页，后台等插线；开始投屏时才显示投屏画面（首次配对会显示连接码）。</string>
+    <string name="settings_boot_silent_wired">开机后不显示首页，后台等插线；需要在手机上确认配对或开始投屏时才打开界面。</string>
     <string name="settings_boot_silent_wireless_both">开机后后台待命：手机蓝牙连上时打开 OpenHC 自动连接；插线则改走有线。</string>
     <string name="settings_boot_silent_wireless_blocked">开机后后台等插线；手机蓝牙连上时改走无线自动连接。</string>
     <string name="settings_boot_overlay_missing_silent">还差悬浮窗权限：安卓 10 起开机静默连接需要它，手机连上时才可显示投屏。点这里开启。</string>

@@ -19,7 +19,7 @@ import android.widget.TextView
  * 手写 View 控件库（4.4 fork：View 体系版，全部程序化构建，不用 XML）。
  *
  * 对照已删除的 Compose 版 Widgets.kt：
- * - PageTitle / TopBarButton / CardBox / PillButton / ActionButton / PinBoxes；
+ * - PageTitle / TopBarButton / CardBox / PillButton / ActionButton；
  * - SettingsGroup + GroupRow / SwitchRow / ChoiceRow / RowTitle / RowDescription / RowNote / PillSwitch。
  * 观感（配色、字号、圆角）照旧，只是载体从 Composable 换成普通 View。
  */
@@ -435,39 +435,3 @@ internal class PillSwitch(context: Context) : View(context) {
         roundRect(canvas, knobLeft, inset, knobLeft + knobDiameter, inset + knobDiameter, knobDiameter / 2f)
     }
 }
-
-/**
- * 连接码（PIN）一行：每位一个圆角方框，字号随方框缩放。
- * 方框边长与间距的算法照搬已删的 QrPinLayout：方框上限 100dp（紧凑 56dp），
- * 间距取 16dp 与方框 16% 的较小者，宽度不够就按位均分。
- */
-internal fun pinSizes(context: Context, widthPx: Int, digits: Int): Pair<Int, Int> {
-    val maxBox = context.dp(if (context.compactLayout()) Dimens.PIN_BOX_COMPACT else Dimens.PIN_BOX)
-    val gap = minOf(context.dp(Dimens.PIN_GAP), (maxBox * Dimens.PIN_GAP_RATIO).toInt())
-    val box = minOf(maxBox, (widthPx - gap * (digits - 1)) / digits)
-    return box to gap
-}
-
-/** 按算好的方框/间距摆一排 PIN 数字，附「连接码 %1$s」的朗读描述。 */
-internal fun pinBoxes(context: Context, pin: String, boxPx: Int, gapPx: Int): LinearLayout =
-    LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
-        contentDescription = context.getString(io.github.gcbond.openhc.R.string.home_pin_description, pin)
-        pin.forEachIndexed { index, digit ->
-            addView(
-                TextView(context).apply {
-                    text = digit.toString()
-                    setTextSize(TypedValue.COMPLEX_UNIT_PX, boxPx * 0.8f)
-                    setTextColor(Palette.PinText)
-                    // 数字用等宽字体，位位对齐。
-                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    background = solidRound(Palette.PinBox, context.dp(12f).toFloat())
-                },
-                LinearLayout.LayoutParams(boxPx, boxPx).apply {
-                    if (index < pin.length - 1) marginEnd = gapPx
-                },
-            )
-        }
-    }

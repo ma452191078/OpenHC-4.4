@@ -52,12 +52,6 @@ internal object Palette {
     /** 二维码底板 = 原型 --qr-paper（近白，扫码需要高对比）。 */
     val QrPanel = 0xFFEEF4FA.toInt()
 
-    /** 连接码方框底色 = 原型 --inset。 */
-    val PinBox = 0xFF0A111B.toInt()
-
-    /** 连接码数字 = 原型 --text。 */
-    val PinText = 0xFFE9F1F9.toInt()
-
     /** 主按钮不再用渐变：起点/终点都映射到实色 acc。 */
     val PrimaryStart = 0xFF37E6DC.toInt()
     val PrimaryEnd = 0xFF37E6DC.toInt()
@@ -194,12 +188,6 @@ internal object Dimens {
     const val RADIUS_LG = 16f
     const val RADIUS_MD = 12f
     const val RADIUS_SM = 8f
-
-    /** 连接码方框的边长上限（正常 / 紧凑），与格间距上限、间距比例一起用。 */
-    const val PIN_BOX = 100f
-    const val PIN_BOX_COMPACT = 56f
-    const val PIN_GAP = 16f
-    const val PIN_GAP_RATIO = 0.16f
 }
 
 /** dp / sp 换算成 px。 */

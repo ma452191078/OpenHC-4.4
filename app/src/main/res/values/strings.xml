@@ -66,7 +66,7 @@
     <string name="notice_identity_invalid">安装包不完整（%1$s），请重新安装。</string>
     <string name="notice_vpn_required">首次使用有线连接时，请允许 VPN 授权。它只用于建立手机连接，不会更改车机的网络访问。</string>
     <string name="notice_vpn_unavailable">系统未能提供有线连接所需的 VPN 功能。原因：%1$s</string>
-    <string name="notice_trust_corrupt">配对记录损坏（%1$s），清除后已配对手机需重新输入连接码。</string>
+    <string name="notice_trust_corrupt">配对记录损坏（%1$s），清除后已配对手机需重新配对。</string>
     <string name="notice_trust_unavailable">读不了配对记录：%1$s</string>
     <string name="notice_start_failed">无法开始：%1$s</string>
     <string name="notice_ended">上次连接结束：%1$s</string>
@@ -127,7 +127,7 @@
     <string name="notification_projecting_text">点按回到 OpenHC</string>
     <string name="notification_connecting">OpenHC 正在连接手机</string>
     <string name="notification_connecting_text">请按车机屏幕上的提示操作</string>
-    <string name="notification_pairing_text">请在手机上输入车机屏幕上的连接码</string>
+    <string name="notification_pairing_text">请按手机提示完成配对</string>
     <string name="notification_waiting">OpenHC 正在等待手机</string>
     <string name="notification_waiting_text">请用数据线连接华为手机</string>
     <string name="notification_replug_text">请拔掉数据线，等 5 秒以上再插回</string>
