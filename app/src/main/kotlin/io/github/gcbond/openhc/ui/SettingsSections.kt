@@ -43,6 +43,8 @@ import io.github.gcbond.openhc.settings.ClarityPreferences
 import io.github.gcbond.openhc.settings.MediaKeyPreferences
 import io.github.gcbond.openhc.settings.VideoPreferences
 import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.wireless.WirelessNetworkPlan
 import io.github.gcbond.openhc.startup.BootOutcome
 import io.github.gcbond.openhc.startup.BootRecord
@@ -231,8 +233,45 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
                     rebuild()
                 },
             )
+            // 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈（默认自动，保持老行为）。
+            group.addRowView(wiredModeRow())
         }
         addView(group)
+    }
+
+    /**
+     * 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈。默认「自动」保持老行为（有 VPN 授权走 TUN，没有降级）。
+     * 车机上常开代理（Clash 之类）时选「用户态协议栈」，两者不抢 VPN。下次有线连接生效。
+     */
+    private fun wiredModeRow(): View {
+        val prefs = WiredNetworkPreferences(context)
+        val modes = WiredNetworkMode.entries
+        val vpnGranted = VpnConsent.isGranted(context)
+        // 「自动」时把这次会走哪条路直接写出来，车主不用去猜自己的授权状态。
+        val description = context.getString(R.string.settings_wired_mode_hint) + "。" + context.getString(
+            R.string.settings_wired_mode_note_auto,
+            context.getString(
+                if (vpnGranted) R.string.settings_wired_mode_tun else R.string.settings_wired_mode_user_stack,
+            ),
+        )
+        return choiceRow(
+            context,
+            context.getString(R.string.settings_wired_mode),
+            modes.map { mode ->
+                context.getString(
+                    when (mode) {
+                        WiredNetworkMode.AUTO -> R.string.settings_wired_mode_auto
+                        WiredNetworkMode.TUN -> R.string.settings_wired_mode_tun
+                        WiredNetworkMode.USER_STACK -> R.string.settings_wired_mode_user_stack
+                    },
+                )
+            },
+            modes.indexOf(prefs.mode).coerceAtLeast(0),
+            description,
+        ) { index ->
+            prefs.mode = modes[index]
+            rebuild()
+        }
     }
 }
 

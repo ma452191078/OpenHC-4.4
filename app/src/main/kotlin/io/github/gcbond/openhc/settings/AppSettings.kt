@@ -43,12 +43,25 @@ class AppSettings(context: Context) {
         set(value) = prefs.edit { putBoolean(KEY_NOTIFICATION_ASKED, value) }
 
     /**
-     * 启用有线连接（默认关）：开时首页可以选择有线 / 无线，设置里出现有线相关项，插线拉起的入口生效；
+     * 启用有线连接（默认开）：开时首页可以选择有线 / 无线，设置里出现有线相关项，插线拉起的入口生效；
      * 关时只显示无线，插线拉起、开机等插线都不处理。改动在下一次打开首页/设置时生效。
      */
     var wiredEnabled: Boolean
-        get() = prefs.getBoolean(KEY_WIRED_ENABLED, false)
+        get() = prefs.getBoolean(KEY_WIRED_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_WIRED_ENABLED, value) }
+
+    /**
+     * 已经发给手机、但还没收尾的控制端口；0 表示没有待接管的会话。
+     *
+     * 车机上插线后喵驾会抢到前台，本应用退到后台被系统清掉，而这时手机已经切成 USB 网卡、正拿着
+     * carInfo 里的端口来连车机。新进程如果换端口，手机连不上就只能干等。
+     * 发 carInfo 之前记下端口，正常收尾（收到手机连接、或用户停止、或连接彻底结束）时清零。
+     */
+    var pendingControlPort: Int
+        get() = prefs.getInt(KEY_PENDING_PORT, 0)
+        set(value) = prefs.edit {
+            if (value <= 0) remove(KEY_PENDING_PORT) else putInt(KEY_PENDING_PORT, value)
+        }
 
     private companion object {
         const val FILE = "openhc-settings"
@@ -59,5 +72,6 @@ class AppSettings(context: Context) {
         const val KEY_NOTIFICATION_ASKED = "notification_permission_asked"
         const val KEY_FULL_SCREEN = "full_screen"
         const val KEY_WIRED_ENABLED = "wired_enabled"
+        const val KEY_PENDING_PORT = "pending_control_port"
     }
 }

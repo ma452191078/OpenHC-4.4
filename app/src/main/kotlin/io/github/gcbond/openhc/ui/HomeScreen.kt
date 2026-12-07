@@ -33,6 +33,8 @@ import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.WirelessPreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.wireless.WirelessEndCause
 import io.github.gcbond.openhc.wireless.WirelessNotice
 import io.github.gcbond.openhc.wireless.WirelessPhase
@@ -743,7 +745,15 @@ internal class HomeScreen(
             }
             else -> when (state.notice) {
                 null -> emptyList()
-                Notice.VpnConsentRequired -> listOf(button(R.string.action_grant_vpn) { actions.onGrantVpn() })
+                Notice.VpnConsentRequired -> {
+                    // 「总是 TUN」档下授权是必须的，按钮上就不再写「可选」。
+                    val tunOnly = WiredNetworkPreferences(context).mode == WiredNetworkMode.TUN
+                    listOf(
+                        button(
+                            if (tunOnly) R.string.action_grant_vpn_required else R.string.action_grant_vpn,
+                        ) { actions.onGrantVpn() },
+                    )
+                }
                 is Notice.TrustStoreCorrupt -> listOf(button(R.string.action_reset_trust) { actions.onResetTrustStore() })
                 else -> listOf(button(R.string.home2_wired_primary, enabled = startEnabled) { actions.onStart() })
             }

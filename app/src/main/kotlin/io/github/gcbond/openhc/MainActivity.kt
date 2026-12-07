@@ -30,6 +30,8 @@ import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
 import io.github.gcbond.openhc.settings.UpdatePreferences
+import io.github.gcbond.openhc.settings.WiredNetworkMode
+import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.BootStartPolicy
@@ -77,8 +79,8 @@ class MainActivity : Activity() {
     /** 三屏。 */
     private enum class Screen { HOME, SETTINGS, PROJECTION }
 
-    /** 启动方式:点开始、插线拉起、开机自动打开。 */
-    private enum class StartKind { START, USB_ATTACHED, BOOT }
+    /** 启动方式:点开始、插线拉起、开机自动打开、确认真插上了手机（插线优先）。 */
+    private enum class StartKind { START, USB_ATTACHED, BOOT, PLUGGED }
 
     private val controller: ConnectionController
         get() = (application as OpenHcApp).connection
@@ -294,6 +296,12 @@ class MainActivity : Activity() {
         // 全屏/沉浸状态下差值可能为 0，不能用它覆盖之前测得的有效高度。
         if (navigationBar > 0) DisplayArea.measuredNavigationBarHeight = navigationBar
         recordDecorWindowSize()
+        // 正在等 USB 授权时被别的应用抢走前台，回来要补一次：授权其实给了就直接继续，没给就重新弹框。
+        // 必须排在 startIfPlugged 之前——它只在「没在连接」时才动手，等授权时是有连接的。
+        controller.onUiForeground()
+        // 回到前台时手机插着、没在连接、也没在这次插入上点过停止：当作刚插上（插线优先）。
+        // 不需要 VPN 授权也能连（没有授权就走用户态协议栈），所以插着就自动开始。
+        controller.startIfPlugged { requestStart(StartKind.PLUGGED) }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -662,11 +670,23 @@ class MainActivity : Activity() {
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         settings.usbAttachAccepted = true
         Log.i(TAG, "插线拉起")
-        requestStart(StartKind.USB_ATTACHED)
+        // 这次「接入」是不是真的插上了手机（不是手机切换模式时的重新枚举）：真插上了就插线优先，让无线让出。
+        controller.checkPlug { real ->
+            if (real) requestStart(StartKind.PLUGGED) else requestStart(StartKind.USB_ATTACHED)
+        }
     }
 
-    /** 走启动链:先过权限,再交 VPN 授权,最后派给控制器。 */
+    /** 走启动链:先让无线让位,再过权限,最后按模式交 VPN 授权,派给控制器。 */
     private fun requestStart(kind: StartKind) {
+        // 两种连接同时只能有一种：无线连接正在进行就不开始有线（用户点开始时给出原因）。
+        val wireless = wireless
+        if (wireless != null && wireless.blocksWired) {
+            Log.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
+            if (kind == StartKind.START) {
+                controller.reportBlocked(Notice.StartFailed(getString(R.string.wireless_notice_wireless_active)))
+            }
+            return
+        }
         pendingStart = kind
         askNextPermission()
     }
@@ -697,19 +717,26 @@ class MainActivity : Activity() {
     /** 权限步走完:VPN 授权(经典 startActivityForResult,结果在 onActivityResult)。 */
     private fun continueStart() {
         val kind = pendingStart ?: return
-        // VpnConsent.request:已授权直接回 Granted;要同意就拉起系统授权框;
-        // 车机里没有授权页时回 Unavailable("系统里没有 VPN 授权页")。
-        when (val consent = VpnConsent.request(this, REQ_VPN)) {
-            is VpnConsent.Status.Granted -> {
-                pendingStart = null
-                dispatch(kind)
+        // 开始连接一般不问 VPN 授权：有线在没有授权时会自己改走用户态协议栈（不建 TUN、不需要任何特权），
+        // 功能一样，没必要为了这件事打断用户。
+        // 例外是设置里选了「总是 TUN」：那一档没有授权就完全连不上（用户明确要 TUN，不能偷偷降级），
+        // 这时直接拉起系统授权页，否则「授权 VPN（必须）」按钮点了等于什么都没发生。
+        if (WiredNetworkPreferences(this).mode == WiredNetworkMode.TUN) {
+            when (val consent = VpnConsent.request(this, REQ_VPN)) {
+                is VpnConsent.Status.Granted -> {
+                    pendingStart = null
+                    dispatch(kind)
+                }
+                is VpnConsent.Status.NeedsUserConsent -> Unit // 等授权框的结果回来
+                is VpnConsent.Status.Unavailable -> {
+                    pendingStart = null
+                    controller.reportBlocked(Notice.VpnUnavailable(consent.reason))
+                }
             }
-            is VpnConsent.Status.NeedsUserConsent -> Unit // 等授权框的结果回来
-            is VpnConsent.Status.Unavailable -> {
-                pendingStart = null
-                controller.reportBlocked(Notice.VpnUnavailable(consent.reason))
-            }
+            return
         }
+        pendingStart = null
+        dispatch(kind)
     }
 
     /** VPN 授权框回来:同意了就继续启动,没同意就作为提示发回首页。 */
@@ -750,9 +777,11 @@ class MainActivity : Activity() {
 
     /** 启动方式派给有线控制器。 */
     private fun dispatch(kind: StartKind) {
+        // 无线在等手机的话先让出：有线开始时无线自动退避。
+        wireless?.yieldToWired()
         when (kind) {
             StartKind.START, StartKind.BOOT -> controller.start()
-            StartKind.USB_ATTACHED -> controller.onUsbAttached()
+            StartKind.USB_ATTACHED, StartKind.PLUGGED -> controller.onUsbAttached()
         }
     }
 

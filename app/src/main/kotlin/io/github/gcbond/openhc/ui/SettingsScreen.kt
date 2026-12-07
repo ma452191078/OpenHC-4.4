@@ -215,7 +215,7 @@ internal class SettingsScreen(
                 add(Triple(Nav.DEVICES, context.getString(R.string.settings_nav_devices), "icons/link.svg"))
             }
             add(Triple(Nav.BOOT, context.getString(R.string.settings_boot_title), "icons/nav_boot.svg"))
-            // 「连接方式」暂时隐藏，不在菜单里露出；对应段落代码保留，需要时把这一项加回来即可。
+            add(Triple(Nav.CONNECTION, context.getString(R.string.settings_group_connection), "icons/mode_wired.svg"))
             add(Triple(Nav.UPDATE, context.getString(R.string.settings_nav_update), "icons/nav_update.svg"))
             add(Triple(Nav.DIAG, context.getString(R.string.settings_group_diagnostics), "icons/nav_diag.svg"))
         }
