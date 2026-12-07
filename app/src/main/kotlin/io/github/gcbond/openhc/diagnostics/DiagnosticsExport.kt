@@ -102,9 +102,10 @@ internal object DiagnosticsExport {
     private fun writeReport(app: Context, out: OutputStream, now: Date) {
         val writer = out.bufferedWriter(Charsets.UTF_8)
         writer.write(DiagnosticsReport.header(facts(app, now)))
-        LogRecorder.crashFile()?.let {
-            writer.write(DiagnosticsReport.section("上次崩溃的记录"))
-            copy(it, writer)
+        val crashes = LogRecorder.crashFiles()
+        if (crashes.isNotEmpty()) {
+            writer.write(DiagnosticsReport.section("崩溃记录（应用自记优先；没有 Java 堆栈时看 native 段）"))
+            for (file in crashes) copy(file, writer)
         }
         val logs = LogRecorder.logFiles()
         writer.write(DiagnosticsReport.section(if (logs.isEmpty()) "运行日志（没有记录：可能这台车机不让本应用读日志）" else "运行日志（旧的在前）"))

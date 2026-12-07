@@ -42,6 +42,10 @@ internal object DisplayArea {
     @Volatile
     private var windowedContent: WindowSize? = null
 
+    /** 0.0.10 及更早版本留下的旧缓存：没有区分全屏/非全屏，只在升级后两种模式都还没实测时兜底一次。 */
+    @Volatile
+    private var legacyContent: WindowSize? = null
+
     @Volatile
     private var cachedScreenSize: WindowSize? = null
 
@@ -65,7 +69,12 @@ internal object DisplayArea {
         // 历史尺寸只对同一物理分辨率有效；改过分辨率后重新实测，不能沿用旧画布。
         val cachedScreen = cachedScreenSize
         val cacheMatchesScreen = cachedScreen == null || cachedScreen == WindowSize(screen.width, screen.height)
-        val cached = if (!cacheMatchesScreen) null else if (fullScreen) fullContent else windowedContent
+        val cached = if (!cacheMatchesScreen) {
+            null
+        } else {
+            val sameMode = if (fullScreen) fullContent else windowedContent
+            sameMode ?: if (fullContent == null && windowedContent == null) legacyContent else null
+        }
         val size = DisplaySizePolicy.choose(
             screen = screen,
             window = window,
@@ -117,7 +126,7 @@ internal object DisplayArea {
             val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             fullContent = readSize(prefs, KEY_FULL_WIDTH, KEY_FULL_HEIGHT)
             windowedContent = readSize(prefs, KEY_WINDOWED_WIDTH, KEY_WINDOWED_HEIGHT)
-                ?: readSize(prefs, KEY_LEGACY_WIDTH, KEY_LEGACY_HEIGHT)
+            legacyContent = readSize(prefs, KEY_LEGACY_WIDTH, KEY_LEGACY_HEIGHT)
             cachedScreenSize = readSize(prefs, KEY_SCREEN_WIDTH, KEY_SCREEN_HEIGHT)
         } catch (e: RuntimeException) {
             // 读不到就按没有历史实测值处理。

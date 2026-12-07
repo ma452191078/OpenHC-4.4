@@ -22,7 +22,8 @@ import java.util.Locale
  *
  * - 起一个 `logcat` 子进程：普通应用本来就只读得到自己的日志，安卓 7.0 起再按本进程号过滤一遍；
  *   逐行写进 [CURRENT]，满 [MAX_FILE_BYTES] 就换成 [PREVIOUS]（旧的删掉），最多两份。
- * - 启动时把系统崩溃缓冲里本应用的记录（上次崩溃的堆栈）存进 [CRASH]。
+ * - 启动时把系统崩溃缓冲里本应用的记录存进 [CRASH] / [SYSTEM_CRASH]；4.4 没有 crash buffer 时从 main 缓冲筛选。
+ * - [installCrashHandler] 另把 Java 未捕获异常同步追加到 [JAVA_CRASH]，不依赖系统 crash buffer。
  * - `logcat` 子进程意外退出时隔几秒重启，最多 [MAX_RESTARTS] 次；起不来就不记（不影响别的功能）。
  *
  * 线程：自己的后台线程写文件；[flush] 和读文件的方法可在任意线程调。
@@ -32,9 +33,20 @@ internal object LogRecorder {
     const val DIR = "diagnostics"
     const val CURRENT = "log.txt"
     const val PREVIOUS = "log.1.txt"
+
+    /** 旧版本沿用的系统崩溃缓冲文件名；现在仍会导出，但不再覆盖它。 */
     const val CRASH = "crash.txt"
+
+    /** 应用自己捕获的 Java 未捕获异常；与系统 crash buffer 分开，避免下一次启动时被覆盖。 */
+    const val JAVA_CRASH = "java-crash.txt"
+    const val JAVA_CRASH_PREVIOUS = "java-crash.1.txt"
+
+    /** 本次启动读到的系统崩溃缓冲（安卓 4.4 多数没有这个 buffer）。 */
+    const val SYSTEM_CRASH = "system-crash.txt"
+    private const val PID_FILE = "last-pid"
     const val MAX_FILE_BYTES = 2L * 1024 * 1024
     private const val MAX_CRASH_BYTES = 256 * 1024
+    private const val MAX_JAVA_CRASH_FILE_BYTES = 512 * 1024
     private const val MAX_RESTARTS = 20
     private const val RESTART_DELAY_MS = 5_000L
 
@@ -42,6 +54,8 @@ internal object LogRecorder {
 
     @Volatile
     private var dir: File? = null
+    @Volatile
+    private var previousPid: String? = null
     private var writer: BufferedWriter? = null
     private var written = 0L
 
@@ -49,7 +63,18 @@ internal object LogRecorder {
     fun start(context: Context) {
         synchronized(lock) {
             if (dir != null) return
-            dir = logFolder(context)
+            val folder = logFolder(context)
+            dir = folder
+            previousPid = try {
+                File(folder, PID_FILE).takeIf { it.isFile }?.readText(Charsets.US_ASCII)?.trim()?.takeIf { it.isNotEmpty() }
+            } catch (e: IOException) {
+                null
+            }
+            try {
+                File(folder, PID_FILE).writeText(Process.myPid().toString(), Charsets.US_ASCII)
+            } catch (e: IOException) {
+                // 记不下上次 PID 时，Java 崩溃仍可靠包名识别，只是 native 崩溃可能认不出来。
+            }
         }
         val thread = Thread({ run() }, "OpenHC-LogRecorder")
         thread.isDaemon = true
@@ -84,8 +109,56 @@ internal object LogRecorder {
         return listOf(File(d, PREVIOUS), File(d, CURRENT)).filter { it.isFile }
     }
 
-    /** 上次启动时读到的崩溃记录文件（没有就 null）。 */
-    fun crashFile(): File? = dir?.let { File(it, CRASH) }?.takeIf { it.isFile && it.length() > 0 }
+    /** 所有崩溃证据：应用自记的 Java 异常优先，其次系统 crash 缓冲和 native 崩溃片段。 */
+    fun crashFiles(): List<File> {
+        val d = dir ?: return emptyList()
+        return listOf(JAVA_CRASH, JAVA_CRASH_PREVIOUS, CRASH, SYSTEM_CRASH)
+            .map { File(d, it) }
+            .filter { it.isFile && it.length() > 0 }
+    }
+
+    /**
+     * 安装 Java 未捕获异常处理器。必须在 [start] 拿到日志目录之后调用。
+     * 只记录，不吞异常：写完仍交给原来的处理器，系统照常弹「已停止运行」并退出。
+     */
+    fun installCrashHandler() {
+        val d = dir ?: return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                writeJavaCrash(d, thread, throwable)
+            } catch (ignored: Throwable) {
+                // 崩溃路径上不能再因为写日志失败而改变原有行为。
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    /** 崩溃线程往往是协议/音频线程，不能等后台 logcat 落盘；这里直接同步追加写。 */
+    private fun writeJavaCrash(d: File, thread: Thread, throwable: Throwable) {
+        val file = File(d, JAVA_CRASH)
+        if (file.isFile && file.length() > MAX_JAVA_CRASH_FILE_BYTES) {
+            val old = File(d, JAVA_CRASH_PREVIOUS)
+            old.delete()
+            file.renameTo(old)
+        }
+        val report = buildString {
+            append('\n')
+            append("===== ").append(DiagnosticsReport.stamp()).append(" Java 未捕获异常 =====").append('\n')
+            append("进程 ").append(Process.myPid())
+            append("，线程 ").append(thread.name).append("（id=").append(thread.id).append("）\n")
+            append("OpenHC ").append(io.github.gcbond.openhc.BuildConfig.VERSION_NAME)
+            append("（").append(io.github.gcbond.openhc.BuildConfig.VERSION_CODE).append("，")
+            append(io.github.gcbond.openhc.BuildConfig.BUILD_TYPE).append("）\n")
+            append("Android ").append(Build.VERSION.RELEASE).append("（API ").append(Build.VERSION.SDK_INT).append("）")
+            append("，").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
+            DiagnosticsReport.appendStackTrace(this, throwable)
+        }
+        FileOutputStream(file, true).use { out ->
+            out.write(report.toByteArray(Charsets.UTF_8))
+            out.fd.sync()
+        }
+    }
 
     /** 把还在缓冲里的几行写进文件（导出前调）。 */
     fun flush() {
@@ -204,34 +277,64 @@ internal object LogRecorder {
         }
     }
 
-    /** 系统崩溃缓冲里本应用的记录（普通应用只读得到自己的）存进 [CRASH]，有上限。 */
+    /**
+     * 启动时读一次系统崩溃记录。
+     *
+     * - crash buffer 存在时：整段保存（系统通常已经只给本应用的记录）。
+     * - crash buffer 不存在（不少 4.4 ROM 没有 /dev/log/crash）或为空时：再读 main buffer，
+     *   只筛出本进程的 Java 崩溃与 native tombstone。
+     * 读失败时不删除已有文件：那次失败只说明这次读不到，不代表历史崩溃不存在。
+     */
     private fun saveCrashBuffer() {
         val d = dir ?: return
+        val crashText = readLogcatBuffer("crash")
+        if (crashText != null && crashText.isNotBlank() && !crashText.trimStart().startsWith("logcat:")) {
+            writeCrashSnapshot(File(d, CRASH), "系统 crash 缓冲", crashText)
+            return
+        }
+        val mainText = readLogcatBuffer("main") ?: return
+        val extracted = DiagnosticsReport.extractSystemCrashes(
+            mainText,
+            // main 缓冲里是上一个进程的 PID；本次 PID 只用于兜底。
+            previousPid ?: Process.myPid().toString(),
+            io.github.gcbond.openhc.BuildConfig.APPLICATION_ID,
+        )
+        if (extracted.isNotBlank()) {
+            writeCrashSnapshot(File(d, SYSTEM_CRASH), "系统 main 缓冲中的本应用崩溃片段", extracted)
+        }
+    }
+
+    /** 读一个 logcat buffer；进程起不来或读失败返回 null，和「缓冲为空」区分开。 */
+    private fun readLogcatBuffer(buffer: String): String? {
         val out = StringBuilder()
-        try {
-            val process = ProcessBuilder("logcat", "-d", "-b", "crash", "-v", "threadtime").redirectErrorStream(true).start()
+        return try {
+            val process = ProcessBuilder("logcat", "-d", "-b", buffer, "-v", "threadtime")
+                .redirectErrorStream(true)
+                .start()
             try {
                 BufferedReader(InputStreamReader(process.inputStream, Charsets.UTF_8)).use { reader ->
-                    while (out.length < MAX_CRASH_BYTES) {
+                    while (true) {
                         val line = reader.readLine() ?: break
                         out.append(line).append('\n')
+                        // main 缓冲可能远大于上限：只保留末尾，最近的崩溃才不会被截掉。
+                        if (out.length > MAX_CRASH_BYTES * 2) {
+                            out.delete(0, out.length - MAX_CRASH_BYTES)
+                        }
                     }
                 }
             } finally {
                 process.destroy()
             }
+            if (out.length <= MAX_CRASH_BYTES) out.toString() else out.substring(out.length - MAX_CRASH_BYTES)
         } catch (e: IOException) {
-            return
+            null
         }
-        val text = out.toString().trim()
-        val file = File(d, CRASH)
-        if (text.isEmpty() || text.startsWith("logcat:")) {
-            file.delete()
-            return
-        }
+    }
+
+    private fun writeCrashSnapshot(file: File, source: String, text: String) {
         try {
             val time = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
-            file.writeText("（$time 应用启动时读到的系统崩溃记录）\n$text\n", Charsets.UTF_8)
+            file.writeText("（$time 应用启动时读到的$source）\n${text.trim()}\n", Charsets.UTF_8)
         } catch (e: IOException) {
             // 存不下就算了。
         }

@@ -55,4 +55,58 @@ class DiagnosticsReportTest {
     fun sectionTitlesStandOut() {
         assertEquals("\n===== 运行日志 =====\n", DiagnosticsReport.section("运行日志"))
     }
+
+    @Test
+    fun stackTraceIncludesCauseChainAndThreadInformationIsAddedByRecorder() {
+        val error = IllegalStateException("外层失败", RuntimeException("根因"))
+        val text = buildString { DiagnosticsReport.appendStackTrace(this, error) }
+        assertTrue(text.startsWith("java.lang.IllegalStateException: 外层失败\n"))
+        assertTrue("\tat io.github.gcbond.openhc.diagnostics.DiagnosticsReportTest" in text)
+        assertTrue("Caused by: java.lang.RuntimeException: 根因" in text)
+    }
+
+    @Test
+    fun systemCrashExtractionKeepsOnlyOurJavaCrash() {
+        val text = """
+            12-06 18:03:20.000  1111  1111 E AndroidRuntime: FATAL EXCEPTION: main
+            12-06 18:03:20.000  1111  1111 E AndroidRuntime: Process: com.other.app, PID: 1111
+            12-06 18:03:20.000  1111  1111 E AndroidRuntime: java.lang.RuntimeException: other
+            12-06 18:03:20.010  1111  1111 E AndroidRuntime: 	at com.other.App.main(App.java:1)
+            12-06 18:03:21.000  2584  2584 E AndroidRuntime: FATAL EXCEPTION: main
+            12-06 18:03:21.000  2584  2584 E AndroidRuntime: Process: io.github.gcbond.openhc, PID: 2584
+            12-06 18:03:21.000  2584  2584 E AndroidRuntime: java.lang.IllegalStateException: ours
+            12-06 18:03:21.010  2584  2584 E AndroidRuntime: 	at io.github.gcbond.openhc.MainActivity.onCreate(MainActivity.kt:1)
+            12-06 18:03:21.100  2584  2600 I OpenHC-Display: 后续普通日志不属于崩溃块
+        """.trimIndent()
+        val extracted = DiagnosticsReport.extractSystemCrashes(text, "2584", "io.github.gcbond.openhc")
+        assertTrue("ours" in extracted)
+        assertTrue("MainActivity.onCreate" in extracted)
+        assertFalse("com.other.app" in extracted)
+        assertFalse("other" in extracted)
+        assertFalse("后续普通日志" in extracted)
+    }
+
+    @Test
+    fun systemCrashExtractionKeepsNativeTombstoneForPreviousPid() {
+        val text = """
+            12-06 18:03:21.000  1900  1900 F libc    : Fatal signal 11 (SIGSEGV), code 1, fault addr 0 in tid 6518 (OpenHC-Video)
+            12-06 18:03:21.100  1900  1900 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+            12-06 18:03:21.100  1900  1900 F DEBUG   : pid: 2584, tid: 6518, name: OpenHC-Video  >>> io.github.gcbond.openhc <<<
+            12-06 18:03:21.110  1900  1900 F DEBUG   : backtrace:
+            12-06 18:03:21.110  1900  1900 F DEBUG   :     #00 pc 00012345  /system/lib/libomx.so
+        """.trimIndent()
+        val extracted = DiagnosticsReport.extractSystemCrashes(text, "2584", "io.github.gcbond.openhc")
+        assertTrue("Fatal signal 11" in extracted)
+        assertTrue("libomx.so" in extracted)
+    }
+
+    @Test
+    fun systemCrashExtractionRejectsNativeTombstoneFromOtherProcess() {
+        val text = """
+            12-06 18:03:21.000  1900  1900 F libc    : Fatal signal 11 (SIGSEGV), code 1 in tid 6518
+            12-06 18:03:21.100  1900  1900 F DEBUG   : pid: 9999, tid: 6518, name: other  >>> com.other.app <<<
+            12-06 18:03:21.110  1900  1900 F DEBUG   :     #00 pc 00012345  /system/lib/libother.so
+        """.trimIndent()
+        assertEquals("", DiagnosticsReport.extractSystemCrashes(text, "2584", "io.github.gcbond.openhc"))
+    }
 }

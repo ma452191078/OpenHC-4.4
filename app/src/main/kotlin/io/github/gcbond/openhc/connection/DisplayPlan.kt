@@ -13,11 +13,11 @@ data class WindowSize(val width: Int, val height: Int)
 /**
  * 自动画布的尺寸选择（纯逻辑）。
  *
- * - 非全屏：普通最大化窗口直接用 DecorView 的实际尺寸（已排除系统导航栏）；若当前已经处于全屏，
- *   则扣回导航栏或使用上次同模式的实测值。
- * - 全屏：普通最大化窗口在隐藏导航栏后可达到物理屏幕大小；分屏/自由窗口的宽度小于物理屏时，
- *   不能按整屏声明，必须使用窗口实际大小。
- * - 同模式的上次投屏实测值优先于估算，兼容那些系统资源高度与车机真实底栏不一致的 ROM。
+ * - 分屏/自由窗口：宽度小于物理屏，或高度差超出状态栏+导航栏时，按当前窗口实际尺寸声明，不能补成整屏。
+ * - 最大化窗口：同模式的上次投屏实测尺寸优先（投屏视图 onLayout 的结果最准，能兼容系统资源高度与车机
+ *   真实底栏不一致的 ROM）；没有历史实测时才用 DecorView 当前尺寸或按导航栏估算。当前窗口只在没有
+ *   缓存时兜底——首页的 DecorView 尺寸不等于投屏页的可用区域，抢先使用会让每次启动后的第一次连接
+ *   错误地声明成物理屏大小。
  */
 object DisplaySizePolicy {
     fun choose(
@@ -36,11 +36,23 @@ object DisplaySizePolicy {
         // 宽度没有占满物理屏，或高度差超出状态栏+导航栏：分屏、自由窗口、定制底栏等，
         // 都按实际窗口处理，不能擅自补成整屏。
         val systemBars = navigationBarHeight + statusBarHeight.coerceAtLeast(0)
-        if (actualWindow != null &&
-            (actualWindow.width < screenWidth || screenHeight - actualWindow.height > systemBars + 1)
-        ) {
+        val maximized = actualWindow == null ||
+            (actualWindow.width >= screenWidth && screenHeight - actualWindow.height <= systemBars + 1)
+        if (actualWindow != null && !maximized) {
             return even(actualWindow)
         }
+
+        // 最大化窗口下，上次同模式投屏的真实视图尺寸优先。
+        // DecorView 的尺寸不等于投屏页的可用区域：不少车机有自己的常驻底栏/定制 SystemUI，
+        // 按系统资源值算出的窗口高度会偏差，只有投屏视图 onLayout 实测过的尺寸才准。
+        // 以前的版本一直优先用这个值；当前窗口尺寸只在没有历史实测时兜底。
+        // 但缓存必须属于同一种窗口形态：最大化时不能用分屏的窄宽度，非全屏也不能用整屏高度。
+        val lastProjection = cached?.takeIf { previous ->
+            previous.width in 1..screen.width && previous.height in 1..screen.height &&
+                previous.width >= screenWidth && (!fullScreen || previous.height <= screenHeight) &&
+                (fullScreen || previous.height < screenHeight)
+        }
+        if (lastProjection != null) return even(lastProjection)
 
         if (actualWindow != null) {
             if (fullScreen && actualWindow.height >= screenHeight) {
@@ -52,15 +64,6 @@ object DisplaySizePolicy {
                 return even(actualWindow)
             }
         }
-
-        // 窗口尚未布局，或当前系统栏状态与目标相反：可使用上次同模式投屏的真实视图尺寸。
-        // 但缓存必须属于同一种窗口形态：最大化时不能用分屏的窄宽度，非全屏也不能用整屏高度。
-        val lastProjection = cached?.takeIf { previous ->
-            previous.width in 1..screen.width && previous.height in 1..screen.height &&
-                previous.width >= screenWidth && (!fullScreen || previous.height <= screenHeight) &&
-                (fullScreen || previous.height < screenHeight)
-        }
-        if (lastProjection != null) return even(lastProjection)
 
         return if (fullScreen) {
             // 最大化窗口全屏后隐藏状态栏和导航栏，通常可达到物理屏大小。

@@ -63,6 +63,8 @@ class OpenHcApp : MultiDexApplication() {
         super.onCreate()
         // 一启动就开始记自己的日志（「设置 → 诊断 → 导出诊断日志」用），越早越能把启动过程记全。
         LogRecorder.start(this)
+        // 4.4 很多 ROM 没有 /dev/log/crash：默认异常处理器之外再同步落盘一份 Java 崩溃堆栈。
+        LogRecorder.installCrashHandler()
         // 仪表盘多媒体通道：连上后等 HiCar 通道喂媒体信息（标题在投放时固定为「HiCar」）。
         dimMedia.start()
         // 调试探针（仅 debug 包）：adb 广播触发 HiCar 元数据请求，用来确认 514/515 走哪个 module/type。

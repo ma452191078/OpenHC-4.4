@@ -107,7 +107,8 @@ class DisplayPlanTest {
         val emulator = ScreenSpec(1280, 800, 160, 30)
         val fullCache = WindowSize(1280, 800)
         val windowedCache = WindowSize(1280, 730)
-        // 当前已是全屏，下次却选非全屏：不能沿用当前 800 高，使用上次非全屏实测值。
+        // 当前窗口报告整屏（例如冷启动尚未完成布局、或车机有常驻底栏），下次却选非全屏：
+        // 必须使用上次非全屏投屏的真实视图尺寸，不能被 DecorView 的估算值抢先。
         assertEquals(
             windowedCache,
             DisplaySizePolicy.choose(emulator, fullCache, windowedCache, false, 48, 25),
@@ -116,6 +117,11 @@ class DisplayPlanTest {
         assertEquals(
             fullCache,
             DisplaySizePolicy.choose(emulator, WindowSize(1280, 752), fullCache, true, 48, 25),
+        )
+        // 车机有定制底栏：DecorView 报整屏，但上次投屏实测高度更小，仍以实测为准。
+        assertEquals(
+            WindowSize(1280, 730),
+            DisplaySizePolicy.choose(emulator, WindowSize(1280, 800), WindowSize(1280, 730), true, 48, 25),
         )
     }
 
