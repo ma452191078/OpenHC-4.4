@@ -24,19 +24,7 @@ internal object QrBitmap {
      * @return 内容为空、尺寸非法或编码失败（内容超限等）时返回 null，界面按无图收起。
      */
     fun encode(content: String, size: Int): Bitmap? {
-        if (content.isEmpty() || size <= 0) return null
-        // 纠错 M：手机扫码允许中等污损，上游默认档位。
-        // MARGIN=0：zxing 默认四周加 4 模块安静区，尺寸越大白边越宽、码体占比越小；
-        // 安静区改由白底板内边距承担，位图只画码体。
-        val hints = mapOf(
-            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-            EncodeHintType.MARGIN to 0,
-        )
-        val matrix: BitMatrix = try {
-            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
-        } catch (_: Exception) {
-            return null
-        }
+        val matrix = encodeMatrix(content, size) ?: return null
         val width = matrix.width
         val height = matrix.height
         val pixels = IntArray(width * height)
@@ -50,5 +38,24 @@ internal object QrBitmap {
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
         bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
         return bitmap
+    }
+
+    /** 二维码矩阵单独抽出，JVM 测试可直接解码，不依赖 Android Bitmap。 */
+    internal fun encodeMatrix(content: String, size: Int): BitMatrix? {
+        if (content.isEmpty() || size <= 0) return null
+        // 纠错 M：手机扫码允许中等污损，上游默认档位。
+        // MARGIN=0：zxing 默认四周加 4 模块安静区，尺寸越大白边越宽、码体占比越小；
+        // 安静区改由白底板内边距承担，位图只画码体。
+        val hints = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+            EncodeHintType.MARGIN to 0,
+            // ZXing 默认 ISO-8859-1；车辆备注允许中文，必须显式声明 UTF-8，否则扫码后名称乱码。
+            EncodeHintType.CHARACTER_SET to "UTF-8",
+        )
+        return try {
+            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size, hints)
+        } catch (_: Exception) {
+            null
+        }
     }
 }

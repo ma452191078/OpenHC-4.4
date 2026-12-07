@@ -12,14 +12,14 @@ import java.io.IOException
  * 图标放在 `assets/brands/`（原样 PNG，不经过 aapt 压缩）：既用来在首页、设置页显示，
  * 也作为 HiCar 品牌图标（dataType 502）原样回传给手机。
  *
- * [deviceName] 为空表示不覆盖 `openhc-identity.json` 里的车机名称（领克图标沿用原名称）。
+ * [deviceName] 为空表示不覆盖 `openhc-identity.json` 里的车机名称（领克图标沿用原名称或蓝牙名）。
  */
 internal enum class CarBrand(
     /** 存进 SharedPreferences 的稳定标识，不能改。 */
     val id: String,
     /** 设置页、首页显示的名称。 */
     val displayName: String,
-    /** 选择后覆盖 `host.deviceName`；null 表示沿用身份文件里的名称。 */
+    /** 未设置自定义备注时作为手机端车辆显示名；null 表示继续读蓝牙名或身份文件。 */
     val deviceName: String?,
     /** assets 里的图标路径。 */
     private val assetPath: String,

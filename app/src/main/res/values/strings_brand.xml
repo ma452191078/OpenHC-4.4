@@ -8,4 +8,16 @@
     <string name="settings_brand_selected">当前：%1$s</string>
     <string name="settings_brand_applied">已选择「%1$s」，下次连接生效</string>
     <string name="settings_brand_default_applied">已恢复默认</string>
+    <string name="settings_vehicle_name_group">车辆名称</string>
+    <string name="settings_vehicle_name_title">手机端显示名称</string>
+    <string name="settings_vehicle_name_desc">用于区分不同设备。优先级：自定义名称 → 品牌名称 → 车机蓝牙名称 → 身份默认名；下次连接生效。</string>
+    <string name="settings_vehicle_name_hint">最多 30 个字符。保存时会尝试同步车机系统蓝牙名；若系统拒绝修改，名称仍会在 OpenHC / HiCar 连接信息中生效。已保存在手机上的旧车辆名称可能需要删除旧配对后重新扫码才会更新。</string>
+    <string name="settings_vehicle_name_input_hint">例如：我的比亚迪</string>
+    <string name="settings_vehicle_name_save">保存名称</string>
+    <string name="settings_vehicle_name_clear">清除自定义名称</string>
+    <string name="settings_vehicle_name_invalid">名称需为 1～30 个字符，请缩短后再保存</string>
+    <string name="settings_vehicle_name_saved">已保存车辆名称，下次连接生效</string>
+    <string name="settings_vehicle_name_saved_bt">已保存并同步车机蓝牙名，下次连接生效</string>
+    <string name="settings_vehicle_name_cleared">已清除自定义名称</string>
+    <string name="settings_vehicle_name_restore_failed">自定义名称已清除；系统蓝牙名暂时未能恢复，将继续使用原名称作为显示兜底</string>
 </resources>

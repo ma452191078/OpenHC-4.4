@@ -975,6 +975,7 @@ class WirelessController(
     }
 
     /** 读手机的蓝牙名称（「设置 → 设备」里显示用）；读不到或没权限返回 null，不影响连接。 */
+    @SuppressLint("MissingPermission") // 已捕获 RuntimeException（含 SecurityException）。
     private fun phoneName(address: String): String? = try {
         BluetoothStatus.adapter(app)?.getRemoteDevice(address)?.name?.takeIf { it.isNotBlank() }
     } catch (e: RuntimeException) {

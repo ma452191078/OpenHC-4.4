@@ -491,6 +491,7 @@ internal class DeviceManagerSection(private val context: Context) : LinearLayout
     }
 
     /** 显示名：优先用配对时记下的名称，其次现场读蓝牙名称，都读不到就显示地址。 */
+    @android.annotation.SuppressLint("MissingPermission") // 下方捕获 RuntimeException（含 SecurityException）。
     private fun deviceName(device: WirelessPreferences.PairedDevice): String {
         device.name?.takeIf { it.isNotBlank() }?.let { return it }
         return try {

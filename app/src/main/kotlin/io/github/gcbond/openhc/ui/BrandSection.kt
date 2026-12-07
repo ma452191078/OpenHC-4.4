@@ -3,17 +3,23 @@ package io.github.gcbond.openhc.ui
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.text.InputFilter
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import io.github.gcbond.openhc.CarBrand
 import io.github.gcbond.openhc.R
+import io.github.gcbond.openhc.connection.VehicleBluetoothName
+import io.github.gcbond.openhc.identity.VehicleDisplayName
 import io.github.gcbond.openhc.settings.BrandPreferences
+import io.github.gcbond.openhc.settings.VehicleNamePreferences
 
 /**
  * 「车辆品牌」设置段：一个「默认」格 + 19 个车标格。
@@ -24,6 +30,7 @@ import io.github.gcbond.openhc.settings.BrandPreferences
 internal class BrandSection(context: Context) : LinearLayout(context) {
 
     private val preferences = BrandPreferences(context)
+    private val namePreferences = VehicleNamePreferences(context)
 
     init {
         orientation = VERTICAL
@@ -32,13 +39,140 @@ internal class BrandSection(context: Context) : LinearLayout(context) {
 
     fun rebuild() {
         removeAllViews()
+        addView(vehicleNameGroup())
         val group = SettingsGroup(context, context.getString(R.string.settings_brand_group))
         group.addRowView(header())
         group.addRowView(grid())
         addView(
             group,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(14f)
+            },
         )
+    }
+
+    /** 车辆备注：保存时尽力同步系统蓝牙名；系统权限失败不影响 OpenHC 内的显示覆盖。 */
+    private fun vehicleNameGroup(): SettingsGroup =
+        SettingsGroup(context, context.getString(R.string.settings_vehicle_name_group)).apply {
+            row {
+                addView(rowHeader(context, context.getString(R.string.settings_vehicle_name_title)))
+                addView(
+                    rowDescription(context, context.getString(R.string.settings_vehicle_name_desc)),
+                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = context.dp(4f)
+                    },
+                )
+                addView(
+                    rowNote(context, context.getString(R.string.settings_vehicle_name_hint)),
+                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = context.dp(6f)
+                    },
+                )
+
+                val input = EditText(context).apply {
+                    setSingleLine(true)
+                    filters = arrayOf(InputFilter.LengthFilter(VehicleDisplayName.MAX_LENGTH))
+                    imeOptions = EditorInfo.IME_ACTION_DONE
+                    setText(namePreferences.customName ?: "")
+                    hint = context.getString(R.string.settings_vehicle_name_input_hint)
+                    setTextColor(Palette.Text)
+                    setHintTextColor(Palette.Muted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    background = solidRound(Palette.Inset, context.dp(8f).toFloat(), context.dp(1f).toFloat(), Palette.LineStrong)
+                    val pad = context.dp(10f)
+                    setPadding(pad, pad, pad, pad)
+                }
+                val buttons = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                buttons.addView(
+                    actionButton(context, context.getString(R.string.settings_vehicle_name_save), ActionKind.PRIMARY) {
+                        saveVehicleName(input.text.toString())
+                    },
+                )
+                if (namePreferences.customName != null) {
+                    buttons.addView(
+                        actionButton(context, context.getString(R.string.settings_vehicle_name_clear)) {
+                            clearVehicleName()
+                        },
+                        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = context.dp(8f)
+                        },
+                    )
+                }
+                addView(
+                    input,
+                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = context.dp(10f)
+                    },
+                )
+                addView(
+                    buttons,
+                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = context.dp(8f)
+                    },
+                )
+            }
+        }
+
+    private fun saveVehicleName(raw: String) {
+        val name = VehicleDisplayName.normalizeCustom(raw)
+        if (name == null) {
+            Toast.makeText(context, R.string.settings_vehicle_name_invalid, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val previousOriginal = namePreferences.bluetoothOriginalName
+        val previousApplied = namePreferences.bluetoothAppliedName
+        val currentBluetooth = VehicleBluetoothName.read(context)
+        val originalToKeep = VehicleDisplayName.originalForSave(currentBluetooth, previousOriginal, previousApplied)
+        val bluetoothChanged = VehicleBluetoothName.trySet(context, VehicleDisplayName.protocol(name))
+        namePreferences.setCustomName(
+            name = name,
+            bluetoothOriginalName = if (bluetoothChanged) originalToKeep else previousOriginal,
+            bluetoothAppliedName = if (bluetoothChanged) name else previousApplied,
+        )
+        Toast.makeText(
+            context,
+            if (bluetoothChanged) R.string.settings_vehicle_name_saved_bt else R.string.settings_vehicle_name_saved,
+            Toast.LENGTH_SHORT,
+        ).show()
+        rebuild()
+    }
+
+    private fun clearVehicleName() {
+        val original = namePreferences.bluetoothOriginalName
+        val applied = namePreferences.bluetoothAppliedName
+        val current = VehicleBluetoothName.read(context)
+        when (VehicleDisplayName.clearAction(current, original, applied)) {
+            VehicleDisplayName.BluetoothClearAction.CLEAR_RECOVERY -> {
+                namePreferences.setCustomName(null, null, null)
+                showCleared(restoreFailed = false)
+            }
+            VehicleDisplayName.BluetoothClearAction.KEEP_APPLIED -> {
+                // 原名未知或暂时读不到：保留 applied 标记，显示名不会误用本应用写入的备注。
+                namePreferences.setCustomName(null, original, applied)
+                showCleared(restoreFailed = original != null)
+            }
+            VehicleDisplayName.BluetoothClearAction.RESTORE_ORIGINAL -> {
+                val restored = VehicleBluetoothName.trySet(context, original!!)
+                namePreferences.setCustomName(
+                    name = null,
+                    bluetoothOriginalName = if (restored) null else original,
+                    bluetoothAppliedName = if (restored) null else applied,
+                )
+                showCleared(restoreFailed = !restored)
+            }
+        }
+    }
+
+    private fun showCleared(restoreFailed: Boolean) {
+        Toast.makeText(
+            context,
+            if (restoreFailed) R.string.settings_vehicle_name_restore_failed else R.string.settings_vehicle_name_cleared,
+            if (restoreFailed) Toast.LENGTH_LONG else Toast.LENGTH_SHORT,
+        ).show()
+        rebuild()
     }
 
     /** 说明 + 回传提示 + 当前选择。 */

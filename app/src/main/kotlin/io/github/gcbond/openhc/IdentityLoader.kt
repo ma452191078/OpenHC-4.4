@@ -5,7 +5,10 @@ import io.github.gcbond.openhc.core.common.identity.IdentityAssets
 import io.github.gcbond.openhc.identity.IdentityJson
 import io.github.gcbond.openhc.identity.IdentityResolution
 import io.github.gcbond.openhc.identity.StoredText
+import io.github.gcbond.openhc.identity.VehicleDisplayName
 import io.github.gcbond.openhc.settings.BrandPreferences
+import io.github.gcbond.openhc.settings.VehicleNamePreferences
+import io.github.gcbond.openhc.connection.VehicleBluetoothName
 import java.io.FileNotFoundException
 import java.io.IOException
 
@@ -23,25 +26,29 @@ object IdentityLoader {
         class Invalid(val reason: String) : Result
     }
 
-    fun load(context: Context): Result = applyBrandName(context, IdentityResolution.resolve(readBundled(context)))
+    fun load(context: Context): Result = applyVehicleName(context, IdentityResolution.resolve(readBundled(context)))
 
     /**
-     * 「设置 → 车辆品牌」选了车标且该车标带名称时，覆盖身份里的 `deviceName`（手机端显示的车机名称）。
-     * 只改显示名，不动 `brand` 和车型编号；「默认」或未选时原样返回。
+     * 手机端车辆名按「手动备注 → 品牌名 → 车机蓝牙名 → 身份默认名」解析。
+     * 显示名同时覆盖 deviceName、btName 和认证握手的 CAR_BRAND；车型编号、设备 ID 与品牌图标不受影响。
      */
-    private fun applyBrandName(context: Context, result: Result): Result {
+    private fun applyVehicleName(context: Context, result: Result): Result {
         val loaded = result as? Result.Loaded ?: return result
-        val deviceName = BrandPreferences(context.applicationContext).brand?.deviceName ?: return result
-        val assets = loaded.assets
-        if (assets.host.deviceName == deviceName) return result
-        return Result.Loaded(
-            IdentityAssets(
-                host = assets.host.copy(deviceName = deviceName),
-                nearbyKeys = assets.nearbyKeys,
-                authService = assets.authService,
-                authEnvelopeVersion = assets.authEnvelopeVersion,
-            ),
+        val appContext = context.applicationContext
+        val identityName = loaded.assets.host.deviceName
+        val names = VehicleNamePreferences(appContext)
+        val bluetoothName = VehicleDisplayName.bluetoothFallback(
+            current = VehicleBluetoothName.read(appContext),
+            original = names.bluetoothOriginalName,
+            applied = names.bluetoothAppliedName,
         )
+        val deviceName = VehicleDisplayName.resolve(
+            custom = names.customName,
+            brand = BrandPreferences(appContext).brand?.deviceName,
+            bluetooth = bluetoothName,
+            identity = identityName,
+        )
+        return Result.Loaded(VehicleDisplayName.applyToIdentity(loaded.assets, deviceName))
     }
 
     private fun readBundled(context: Context): StoredText = try {
