@@ -731,11 +731,17 @@ class WirelessController(
         userStopped = false
         if (wirelessPrefs.wiredOnly) return blocked(kind, WirelessNotice.WiredOnly, AutoHold.WIRED_ONLY)
         if (wiredActive()) {
-            if (preemptWired) {
-                Log.i(TAG, "有线连接在进行：车主切到无线，先停有线，再开始无线")
-                stopWiredWaiting()
-            } else {
-                return blocked(kind, WirelessNotice.WiredActive, AutoHold.WIRED_ACTIVE)
+            when {
+                preemptWired -> {
+                    Log.i(TAG, "有线连接在进行：车主切到无线，先停有线，再开始无线")
+                    stopWiredWaiting()
+                }
+                // 有线只是停着等插线（手机没插）：不该挡住无线显示二维码等扫码；之后真插上手机仍会拉起有线。
+                kind == Kind.MANUAL && wiredWaitingForPhone() -> {
+                    Log.i(TAG, "有线只是在等插线：先停下，让无线显示二维码等扫码")
+                    stopWiredWaiting()
+                }
+                else -> return blocked(kind, WirelessNotice.WiredActive, AutoHold.WIRED_ACTIVE)
             }
         }
         // 本地热点安卓 8.0 起才有，更早的车机用不了无线。不要求车机 WiFi 开着：开热点时单射频车机自己的 WiFi 本来就会断。
@@ -1553,7 +1559,8 @@ class WirelessController(
         if (pending != null) {
             pendingAfterWait = null
             Log.i(TAG, "扫码等待已停，接着主动回连手机（${pending.why}）")
-            beginReconnect(pending.address, pending.why, preemptWired = false)
+            // 这里都是要主动拨手机的路径（点开始连接、手机蓝牙连上、打开应用自动连接）：有线只是等插线时让它先停下。
+            beginReconnect(pending.address, pending.why, preemptWired = true)
             return
         }
         // 掉流/音频不通重连：等上一次收尾完再拨同一台手机（不看「自动连接手机」开关，避免用户等不到画面）。

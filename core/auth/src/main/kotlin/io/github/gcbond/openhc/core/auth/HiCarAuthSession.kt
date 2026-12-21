@@ -43,6 +43,7 @@ class HiCarAuthSession(
     private val framer = AuthJsonFramer()
     private var authenticator: AccessoryAuthenticator? = null
     private var handshake: PhoneHandshake? = null
+    private var handshakeReply: ByteArray? = null
     private var mode: AuthMode? = null
 
     var isFinished: Boolean = false
@@ -104,12 +105,24 @@ class HiCarAuthSession(
         // 诊断记握手字段（敏感的设备标识不记），便于确认手机型号/系统/HiCar 版本与桌面能力。
         val redacted = JsonObject(body.filterKeys { it != "deviceId" })
         val flags = "has_pin=$hasPin，usb_connection=$usbConnection，version=${version ?: "无"}，握手=${redacted.toString().take(600)}"
-        handshake?.let { previous ->
-            throw MalformedMessageException("本轮认证出现重复的设备握手（上次 has_pin=${previous.hasPin}；这次 $flags）")
-        }
         val deviceId = body.exactString("deviceId")
             ?.takeIf { it.length in 1..AccessoryAuthConfig.MAX_AUTH_ID_BYTES && it.all { c -> c in ' '..'~' } }
             ?: throw MalformedMessageException("deviceId 必须是 1～64 个可打印 ASCII 字符")
+        handshake?.let { previous ->
+            // 新版手机（如 HiCar 15.2）没及时收到握手应答时会把同一份握手重发一遍：
+            // 内容完全相同的按重传幂等处理，原样重发应答，别把整轮认证判失败。
+            if (previous.deviceId == deviceId && previous.hasPin == hasPin && previous.usbConnection == usbConnection &&
+                previous.version == version && previous.data == body
+            ) {
+                val reply = handshakeReply
+                    ?: throw MalformedMessageException("重复的设备握手，但找不到之前的握手应答")
+                return listOf(
+                    HiCarAuthAction.Note("手机重发了同一份设备握手：$flags；原样重发握手应答"),
+                    HiCarAuthAction.Send(reply),
+                )
+            }
+            throw MalformedMessageException("本轮认证出现重复的设备握手（上次 has_pin=${previous.hasPin}；这次 $flags）")
+        }
         val phone = PhoneHandshake(deviceId, hasPin, usbConnection, version, body)
         handshake = phone
         if (usbConnection != config.usbConnection) {
@@ -134,9 +147,11 @@ class HiCarAuthSession(
         // 无线时手机已经从二维码或用户输入拿到连接码，车机不下发。
         if (pin != null && config.usbConnection) response.append(",\"pin_code\":").append(CompactJson.quote(pin))
         response.append('}')
+        val reply = response.toString().toByteArray(Charsets.UTF_8)
+        handshakeReply = reply
         return listOf(
             note,
-            HiCarAuthAction.Send(response.toString().toByteArray(Charsets.UTF_8)),
+            HiCarAuthAction.Send(reply),
             HiCarAuthAction.HandshakeAnswered(deviceId, authMode, pin),
         )
     }

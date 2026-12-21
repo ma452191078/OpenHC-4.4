@@ -44,7 +44,7 @@ internal object LogRecorder {
     /** 本次启动读到的系统崩溃缓冲（安卓 4.4 多数没有这个 buffer）。 */
     const val SYSTEM_CRASH = "system-crash.txt"
     private const val PID_FILE = "last-pid"
-    const val MAX_FILE_BYTES = 2L * 1024 * 1024
+    const val MAX_FILE_BYTES = 1L * 1024 * 1024
     private const val MAX_CRASH_BYTES = 256 * 1024
     private const val MAX_JAVA_CRASH_FILE_BYTES = 512 * 1024
     private const val MAX_RESTARTS = 20

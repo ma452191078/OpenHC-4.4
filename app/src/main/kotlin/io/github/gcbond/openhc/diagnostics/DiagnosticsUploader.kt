@@ -7,6 +7,8 @@ import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.net.CarHttps
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.security.SecureRandom
@@ -64,15 +66,28 @@ internal object DiagnosticsUploader {
         LogRecorder.flush()
         val code = code()
         val name = "$code.txt.gz"
+        val tmp = try {
+            File.createTempFile("openhc-diag-upload-", ".txt.gz", app.cacheDir)
+        } catch (e: IOException) {
+            return Result.Failed(describe(e))
+        }
         return try {
-            val body = body(app)
-                ?: return Result.Failed("报告读不出来，请改用「导出」")
-            formUpload(app, bucket, name, body)
-            Result.Uploaded(code, name)
+            val size = gzipReport(app, tmp)
+            if (size > MAX_BODY_BYTES) {
+                Log.w(TAG, "报告 gzip 后 $size 字节，超过上限，不上传")
+                Result.Failed("报告太大，请改用「导出」")
+            } else {
+                formUpload(app, bucket, name, tmp)
+                Result.Uploaded(code, name)
+            }
         } catch (e: IOException) {
             Result.Failed(describe(e))
         } catch (e: RuntimeException) {
             Result.Failed(describe(e))
+        } catch (e: OutOfMemoryError) {
+            Result.Failed("内存不足，请改用「导出」")
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -81,17 +96,14 @@ internal object DiagnosticsUploader {
         repeat(CODE_LENGTH) { append(CODE_ALPHABET[random.nextInt(CODE_ALPHABET.length)]) }
     }
 
-    /** 报告 → gzip，太大就放弃（null）。 */
-    private fun body(app: Context): ByteArray? {
-        val raw = DiagnosticsExport.buildReport(app, Date())
-        val gz = ByteArrayOutputStream(raw.size / 4 + 1024)
-        GZIPOutputStream(gz).use { it.write(raw) }
-        val body = gz.toByteArray()
-        if (body.size > MAX_BODY_BYTES) {
-            Log.w(TAG, "报告 gzip 后 ${body.size} 字节，超过上限，不上传")
-            return null
+    /** 报告边生成边 gzip 进临时文件（不整份进内存），返回压缩后大小。 */
+    private fun gzipReport(app: Context, file: File): Long {
+        FileOutputStream(file).use { fos ->
+            GZIPOutputStream(fos, 64 * 1024).use { gz ->
+                DiagnosticsExport.writeReport(app, gz, Date())
+            }
         }
-        return body
+        return file.length()
     }
 
     // ---------------- 七牛表单上传 ----------------
@@ -118,20 +130,22 @@ internal object DiagnosticsUploader {
      * 成功回 200 和 `{"key":…,"hash":…}`，失败回错误码和 `{"error":…}`。
      * 证书校验失败（老系统缺新根）时降级重试一次：报告不含密钥，拦不到什么要紧东西。
      */
-    private fun formUpload(context: Context, bucket: String, key: String, body: ByteArray) {
+    private fun formUpload(context: Context, bucket: String, key: String, file: File) {
         try {
-            post(context, bucket, key, body, lenient = false)
+            post(context, bucket, key, file, lenient = false)
         } catch (e: IOException) {
             if (!CarHttps.isTlsProblem(e)) throw e
             Log.w(TAG, "证书校验不通过，改用不校验证书的方式重传：${e.javaClass.simpleName} ${e.message}")
-            post(context, bucket, key, body, lenient = true)
+            post(context, bucket, key, file, lenient = true)
         }
     }
 
-    private fun post(context: Context, bucket: String, key: String, body: ByteArray, lenient: Boolean) {
+    private fun post(context: Context, bucket: String, key: String, file: File, lenient: Boolean) {
         val token = uploadToken(bucket, key)
         val boundary = "OpenHC${System.currentTimeMillis()}"
-        val payload = multipart(token, key, body, boundary)
+        val head = multipartHead(token, key, boundary)
+        val tail = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
+        val total = head.size.toLong() + file.length() + tail.size
         val conn = CarHttps.open(
             context,
             "${BuildConfig.QINIU_UPLOAD_HOST}/",
@@ -142,8 +156,19 @@ internal object DiagnosticsUploader {
             conn.doOutput = true
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-            conn.setFixedLengthStreamingMode(payload.size)
-            conn.outputStream.use { it.write(payload) }
+            conn.setFixedLengthStreamingMode(total)
+            conn.outputStream.use { out ->
+                out.write(head)
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        out.write(buffer, 0, n)
+                    }
+                }
+                out.write(tail)
+            }
             val code = conn.responseCode
             val text = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
@@ -156,8 +181,8 @@ internal object DiagnosticsUploader {
         }
     }
 
-    /** 组 multipart 表单：token、key 两个文本字段，file 字节字段放最后。 */
-    private fun multipart(token: String, key: String, file: ByteArray, boundary: String): ByteArray {
+    /** multipart 表单前半段：token、key 两个文本字段和 file 字段头；文件内容随后流式写入。 */
+    private fun multipartHead(token: String, key: String, boundary: String): ByteArray {
         val out = ByteArrayOutputStream()
         fun field(name: String, value: String) {
             out.write("--$boundary\r\n".toByteArray(Charsets.UTF_8))
@@ -172,8 +197,6 @@ internal object DiagnosticsUploader {
             ("Content-Disposition: form-data; name=\"file\"; filename=\"$key\"\r\n" +
                 "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.UTF_8),
         )
-        out.write(file)
-        out.write("\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8))
         return out.toByteArray()
     }
 

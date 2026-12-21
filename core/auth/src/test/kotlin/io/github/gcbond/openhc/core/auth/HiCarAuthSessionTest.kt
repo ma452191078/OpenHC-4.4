@@ -220,11 +220,28 @@ class HiCarAuthSessionTest {
     }
 
     @Test
+    fun identicalDuplicateHandshakeIsTreatedAsRetransmission() {
+        val s = session(InMemoryTrustStore(), Vectors.string(Vectors.scenario("pair"), "carSeed"))
+        val first = s.feed(bytes(handshake(true)))
+        val firstReply = first.sentText().single()
+        val duplicate = s.feed(bytes(handshake(true)))
+        // 内容完全相同的重发：原样重发握手应答，不再重复上报 HandshakeAnswered，会话继续可用。
+        assertEquals(listOf(firstReply), duplicate.sentText())
+        assertTrue(duplicate.filterIsInstance<HiCarAuthAction.HandshakeAnswered>().isEmpty())
+        assertIs<HiCarAuthAction.Note>(duplicate.first())
+        assertFalse(s.isFinished)
+        // 重复握手之后认证流程照常进行。
+        var last: HiCarAuthAction? = null
+        for (m in Vectors.phoneMessages("pair")) last = s.feed(bytes(phoneEnvelope(3, m))).lastOrNull()
+        assertIs<HiCarAuthAction.Succeeded>(last)
+        assertTrue(s.isFinished)
+    }
+
+    @Test
     fun protocolViolationsThrowAndEndSession() {
         val hiChain = phoneEnvelope(3, Vectors.phoneMessages("pair").first())
         val cases = listOf(
             listOf(hiChain), // 握手之前收到认证数据
-            listOf(handshake(true), handshake(true)), // 重复握手
             listOf(phoneEnvelope(2, "{}")), // 不支持的 oper_type
             listOf("{\"oper_type\":1,\"data\":{}}"), // data 是对象，但握手缺少必填字段
             listOf("{\"oper_type\":\"1\",\"data\":\"{}\"}"), // oper_type 不是整数
