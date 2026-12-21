@@ -233,6 +233,9 @@ class WirelessController(
     /** 多久没画面就结束本次连接、自动重连。 */
     private val STALL_RETRY_MS = 10_000L
 
+    /** 最近这么久内还收到过可播放音频，就认为手机仍在送声：此时不把「没画面」当成断流重连。 */
+    private val STALL_AUDIO_ACTIVE_MS = 3_000L
+
     /** 画面恢复多久以内算恢复（收起提示）。 */
     private val STALL_RESUME_MS = 1_000L
 
@@ -339,6 +342,12 @@ class WirelessController(
                     apply(WirelessSignal.VideoStalled(true))
                 }
                 if (age >= STALL_RETRY_MS) {
+                    // 手机还在出声（例如切到后台只听歌、或视频通道暂时停了但业务还活着）时重连没有意义，
+                    // 只会打断声音。等音频也停了再按断流处理。
+                    if (now - current.audio.lastAudioPacketAtMillis < STALL_AUDIO_ACTIVE_MS) {
+                        handler.postDelayed(this, STALL_CHECK_MS)
+                        return
+                    }
                     stallAnnounced = false
                     if (now - lastStallRetryAt < STALL_RETRY_GUARD_MS) {
                         Log.w(TAG, "视频中断 ${age} 毫秒，但 ${STALL_RETRY_GUARD_MS / 1000} 秒内已经重试过，不再重连")
@@ -459,10 +468,10 @@ class WirelessController(
         cancelAutoRetry()
         val last = if (wirelessPrefs.connectOnBluetooth) wirelessPrefs.lastPhone else null
         if (last != null) {
-            beginReconnect(last, "用户开始连接", preemptWired = false, uiOpening = true)
+            beginReconnect(last, "用户开始连接", preemptWired = true, uiOpening = true)
             if (attempt != null) return@post
         }
-        begin(Kind.MANUAL)
+        begin(Kind.MANUAL, preemptWired = true)
     }
 
     /**
@@ -474,7 +483,7 @@ class WirelessController(
         val last = if (wirelessPrefs.connectOnBluetooth) wirelessPrefs.lastPhone else null
         if (last == null) {
             Log.i(TAG, "没有连成功过的手机，点「开始连接」就留在二维码页")
-            if (attempt == null) begin(Kind.MANUAL)
+            if (attempt == null) begin(Kind.MANUAL, preemptWired = true)
             return@post
         }
         userStopped = false
@@ -705,15 +714,30 @@ class WirelessController(
 
     /**
      * 开一次连接。[kind] 是 [Kind.AUTO]（自动进入的等待）时开始不了只记日志、界面上一行说明（[AutoHold]），不报错。
+     * [preemptWired]：车主主动切到无线（点「开始无线」/「开始连接」）时正在的有线连接先停掉；
+     * 自动进入的等待不抢有线（打开界面不该把正在投屏的有线打断）。
      */
-    private fun begin(kind: Kind, bluetoothTrigger: String? = null, reconnect: ReconnectTarget? = null, resumeWiredAfter: Boolean = false) {
+    private fun begin(
+        kind: Kind,
+        bluetoothTrigger: String? = null,
+        reconnect: ReconnectTarget? = null,
+        resumeWiredAfter: Boolean = false,
+        preemptWired: Boolean = false,
+    ) {
         if (attempt != null) return
         // 真开始了一次连接：静默重试排队作废，间隔回到最短（下次没连上重新退避）。
         cancelSilentRetry()
         silentRetryDelayMs = SILENT_RETRY_MIN_MS
         userStopped = false
         if (wirelessPrefs.wiredOnly) return blocked(kind, WirelessNotice.WiredOnly, AutoHold.WIRED_ONLY)
-        if (wiredActive()) return blocked(kind, WirelessNotice.WiredActive, AutoHold.WIRED_ACTIVE)
+        if (wiredActive()) {
+            if (preemptWired) {
+                Log.i(TAG, "有线连接在进行：车主切到无线，先停有线，再开始无线")
+                stopWiredWaiting()
+            } else {
+                return blocked(kind, WirelessNotice.WiredActive, AutoHold.WIRED_ACTIVE)
+            }
+        }
         // 本地热点安卓 8.0 起才有，更早的车机用不了无线。不要求车机 WiFi 开着：开热点时单射频车机自己的 WiFi 本来就会断。
         if (!WirelessNetworkPlan.hotspotSupported(Build.VERSION.SDK_INT)) {
             return blocked(kind, WirelessNotice.HotspotUnsupported, AutoHold.HOTSPOT_UNSUPPORTED)

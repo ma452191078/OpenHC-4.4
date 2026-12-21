@@ -30,24 +30,52 @@ class FileTrustStore private constructor(
 ) : TrustStore {
     private var memory = InMemoryTrustStore(initial)
 
+    /**
+     * 有线、无线两个控制器各自持有一个 FileTrustStore，指向应用私有目录里的同一个文件。
+     * 读之前从磁盘刷新，提交前也以磁盘上的最新内容为基础合并，避免一个实例用旧快照把另一个实例刚写入的配对覆盖掉。
+     * 文件被用户清除后视为空库；磁盘暂时读不了时保留内存快照，提交仍会失败而不会悄悄丢数据。
+     */
+    private fun refreshFromDisk() {
+        when {
+            !file.exists() -> memory = InMemoryTrustStore(TrustStoreSnapshot.EMPTY)
+            !file.isFile -> Unit
+            else -> try {
+                memory = InMemoryTrustStore(TrustStoreCodec.decode(file.readBytes()))
+            } catch (e: IOException) {
+                Unit
+            } catch (e: MalformedMessageException) {
+                Unit
+            }
+        }
+    }
+
     /** 已配对的手机数（日志用）。 */
     val peerCount: Int
-        @Synchronized get() = memory.snapshot().peers.size
+        get() = synchronized(lockFor(file)) {
+            refreshFromDisk()
+            memory.snapshot().peers.size
+        }
 
-    @Synchronized
     override fun findLocalIdentity(serviceId: ServiceId, authId: ByteArray): LocalIdentity? =
-        memory.findLocalIdentity(serviceId, authId)
+        synchronized(lockFor(file)) {
+            refreshFromDisk()
+            memory.findLocalIdentity(serviceId, authId)
+        }
 
-    @Synchronized
-    override fun findPeer(serviceId: ServiceId, authId: ByteArray): TrustedPeer? = memory.findPeer(serviceId, authId)
+    override fun findPeer(serviceId: ServiceId, authId: ByteArray): TrustedPeer? =
+        synchronized(lockFor(file)) {
+            refreshFromDisk()
+            memory.findPeer(serviceId, authId)
+        }
 
-    @Synchronized
     override fun commitPairing(identity: LocalIdentity, peer: TrustedPeer) {
-        // 先算出新内容、写盘成功后再换内存：写不进去时内存保持原样。
-        val next = InMemoryTrustStore(memory.snapshot())
-        next.commitPairing(identity, peer)
-        writeAtomically(file, TrustStoreCodec.encode(next.snapshot()))
-        memory = next
+        synchronized(lockFor(file)) {
+            // 先按磁盘上的最新内容合并、写盘成功后再换内存：写不进去时内存保持原样。
+            val next = InMemoryTrustStore(readSnapshot(file))
+            next.commitPairing(identity, peer)
+            writeAtomically(file, TrustStoreCodec.encode(next.snapshot()))
+            memory = next
+        }
     }
 
     override fun toString() = "FileTrustStore(${file.name}, ${peerCount} 台手机)"
@@ -56,6 +84,25 @@ class FileTrustStore private constructor(
         const val FILE_NAME = "trust-store.bin"
         private const val TEMP_NAME = ".$FILE_NAME.tmp"
         private const val SET_ASIDE_PREFIX = "$FILE_NAME.bad-"
+        private val locks = HashMap<String, Any>()
+
+        private fun lockFor(file: File): Any {
+            val key = file.absoluteFile.normalize().path
+            synchronized(locks) {
+                return locks.getOrPut(key) { Any() }
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun readSnapshot(file: File): TrustStoreSnapshot = when {
+            !file.exists() -> TrustStoreSnapshot.EMPTY
+            !file.isFile -> throw IOException("${file.path} 不是普通文件")
+            else -> try {
+                TrustStoreCodec.decode(file.readBytes())
+            } catch (e: MalformedMessageException) {
+                throw TrustStoreCorruptException("信任库文件无法解析：${e.message}")
+            }
+        }
 
         /**
          * 打开 [dir] 里的信任库；目录不存在就新建，文件不存在就当空库。上次写到一半留下的临时文件直接删掉
@@ -67,16 +114,11 @@ class FileTrustStore private constructor(
         @Throws(IOException::class)
         fun open(dir: File): FileTrustStore {
             if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) throw IOException("建不了信任库目录 ${dir.path}")
-            File(dir, TEMP_NAME).delete()
             val file = File(dir, FILE_NAME)
-            if (!file.exists()) return FileTrustStore(file, TrustStoreSnapshot.EMPTY)
-            if (!file.isFile) throw IOException("${file.path} 不是普通文件")
-            val snapshot = try {
-                TrustStoreCodec.decode(file.readBytes())
-            } catch (e: MalformedMessageException) {
-                throw TrustStoreCorruptException("信任库文件无法解析：${e.message}")
+            synchronized(lockFor(file)) {
+                File(dir, TEMP_NAME).delete()
+                return FileTrustStore(file, readSnapshot(file))
             }
-            return FileTrustStore(file, snapshot)
         }
 
         /**
@@ -86,12 +128,14 @@ class FileTrustStore private constructor(
         @Throws(IOException::class)
         fun setAside(dir: File, wallClockMillis: Long): File? {
             val file = File(dir, FILE_NAME)
-            if (!file.exists()) return null
-            var target = File(dir, SET_ASIDE_PREFIX + wallClockMillis)
-            var n = 1
-            while (target.exists()) target = File(dir, SET_ASIDE_PREFIX + wallClockMillis + "-" + n++)
-            if (!file.renameTo(target)) throw IOException("把 ${file.name} 改名为 ${target.name} 失败")
-            return target
+            synchronized(lockFor(file)) {
+                if (!file.exists()) return null
+                var target = File(dir, SET_ASIDE_PREFIX + wallClockMillis)
+                var n = 1
+                while (target.exists()) target = File(dir, SET_ASIDE_PREFIX + wallClockMillis + "-" + n++)
+                if (!file.renameTo(target)) throw IOException("把 ${file.name} 改名为 ${target.name} 失败")
+                return target
+            }
         }
 
         /**

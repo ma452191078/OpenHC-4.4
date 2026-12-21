@@ -120,6 +120,9 @@ class WirelessReceiverSession internal constructor(
     /** 主动回连：等手机应答（或等手机上的确认）的截止时间。 */
     private var reconnectDeadline: Long? = null
 
+    /** 自动回连握手超时后已经重试的次数：手机 HiCar 服务偶尔醒来慢，再拨一次往往就能续上。 */
+    private var reconnectHandshakeRetries = 0
+
     /** 主动回连：手机暂时拒绝过、正在等手机上的确认。 */
     private var awaitingPhone = false
 
@@ -461,10 +464,28 @@ class WirelessReceiverSession internal constructor(
                     out.add(WirelessEvent.BluetoothHandshakeCompleted(o.encrypted))
                     if (reconnect != null) requestAuthChannel(nowMillis, out)
                 }
-                BluetoothOutput.HandshakeTimedOut -> finish(
-                    WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${NearbySession.HANDSHAKE_TIMEOUT_MILLIS / 1000} 秒内握手没完成"),
-                    nowMillis, out,
-                )
+                BluetoothOutput.HandshakeTimedOut -> {
+                    val target = reconnect
+                    if (target != null && !authSucceeded && reconnectHandshakeRetries < MAX_RECONNECT_HANDSHAKE_RETRIES) {
+                        reconnectHandshakeRetries++
+                        diag(SessionLayer.NEARBY, "蓝牙控制通道握手超时，重试（第 $reconnectHandshakeRetries 次）", out)
+                        close(control, out)
+                        nearby = null
+                        val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
+                        control = ep
+                        reconnectDeadline = null
+                        out.add(
+                            WirelessAction.ConnectRfcomm(
+                                ep.id, WirelessChannel.BLUETOOTH_CONTROL, target.address, NearbySession.BLUETOOTH_SERVICE_UUID, null,
+                            ),
+                        )
+                    } else {
+                        finish(
+                            WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${NearbySession.HANDSHAKE_TIMEOUT_MILLIS / 1000} 秒内握手没完成"),
+                            nowMillis, out,
+                        )
+                    }
+                }
                 is BluetoothOutput.SocketRequest -> onSocketRequest(o, nowMillis, out)
                 is BluetoothOutput.DataChannelRequest -> onDataChannelRequest(o, nowMillis, out)
                 is BluetoothOutput.DataChannelResult -> onDataChannelResult(o, nowMillis, out)
@@ -628,6 +649,7 @@ class WirelessReceiverSession internal constructor(
             negotiatedFrequency != 0 -> {
                 diag(SessionLayer.SESSION, "手机重发了数据通道协商请求，回同一个频率", out)
                 acceptDataChannel(request, negotiatedFrequency, nowMillis, out)
+                resendConnectionInfoIfWaiting(nowMillis, out)
             }
             networkInfo != null -> answerWithHotspot(request, nowMillis, out)
             else -> {
@@ -669,7 +691,10 @@ class WirelessReceiverSession internal constructor(
                 val why = if (result.result == DataChannelRefusal.NO_CHANNEL.code) "手机：没有可用的数据通道" else "手机忙（结果 ${result.result}）"
                 finish(WirelessEndReason.Failed(WirelessStep.NEGOTIATION, why), nowMillis, out)
             }
-            negotiationConfirmed -> diag(SessionLayer.SESSION, "手机重复确认了协商结果，忽略", out)
+            negotiationConfirmed -> {
+                diag(SessionLayer.SESSION, "手机重复确认了协商结果，忽略", out)
+                resendConnectionInfoIfWaiting(nowMillis, out)
+            }
             else -> {
                 val confirmed = result.frequencyMhz
                 if (confirmed != null && confirmed != negotiatedFrequency) {
@@ -750,6 +775,14 @@ class WirelessReceiverSession internal constructor(
                 if (!ended) out.add(WirelessEvent.ConnectionInfoSent(wifiPort, mac, info.hotspotChannel))
             }
         }
+    }
+
+    /** 手机进了 WiFi 阶段却又重发协商/确认时，把连接串原样再发一遍（只重发，不重复报「已发送」事件）。 */
+    private fun resendConnectionInfoIfWaiting(nowMillis: Long, out: Out) {
+        val net = networkInfo ?: return
+        val layer = nearby ?: return
+        if (!connectionInfoSent || wifiPort == 0 || phoneOnWifi) return
+        handleBluetooth(call(WirelessStep.PHONE_JOIN) { layer.sendConnectionInfo(connectionInfo(net, wifiPort)) }, nowMillis, out)
     }
 
     // ---------------- WiFi 阶段（内嵌的有线编排器） ----------------
@@ -865,6 +898,9 @@ class WirelessReceiverSession internal constructor(
         "WirelessReceiverSession(已结束=$ended, 认证=$authSucceeded, 频率=$negotiatedFrequency, WiFi 已接上=$phoneOnWifi)"
 
     private companion object {
+        /** 自动回连握手超时后最多重试几次（总尝试 = 1 + 这个数）。 */
+        private const val MAX_RECONNECT_HANDSHAKE_RETRIES = 2
+
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }
 }

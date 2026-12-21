@@ -2,7 +2,6 @@ package io.github.gcbond.openhc.ui
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -31,6 +30,7 @@ import io.github.gcbond.openhc.connection.EndCause
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
+import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.WirelessPreferences
 import io.github.gcbond.openhc.settings.WiredNetworkMode
@@ -1233,12 +1233,16 @@ internal class HomeScreen(
     /** 4.4/5.1：应用还能直接打开系统蓝牙（新系统才要用户自己去开）。 */
     @SuppressLint("MissingPermission")
     private fun enableBluetooth() {
-        @Suppress("DEPRECATION")
-        val adapter = BluetoothAdapter.getDefaultAdapter()
+        val adapter = BluetoothStatus.adapter(context)
         if (adapter == null) {
             Toast.makeText(context, R.string.wireless_notice_bt_unsupported, Toast.LENGTH_SHORT).show()
         } else {
-            adapter.enable()
+            try {
+                @Suppress("DEPRECATION")
+                adapter.enable()
+            } catch (e: RuntimeException) {
+                Toast.makeText(context, R.string.wireless_notice_bt_enable_failed, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

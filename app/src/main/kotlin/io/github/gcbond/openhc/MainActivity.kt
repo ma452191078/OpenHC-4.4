@@ -678,14 +678,11 @@ class MainActivity : Activity() {
 
     /** 走启动链:先让无线让位,再过权限,最后按模式交 VPN 授权,派给控制器。 */
     private fun requestStart(kind: StartKind) {
-        // 两种连接同时只能有一种：无线连接正在进行就不开始有线（用户点开始时给出原因）。
-        val wireless = wireless
-        if (wireless != null && wireless.blocksWired) {
-            Log.i(TAG, "无线连接正在进行，不开始有线连接（$kind）")
-            if (kind == StartKind.START) {
-                controller.reportBlocked(Notice.StartFailed(getString(R.string.wireless_notice_wireless_active)))
-            }
-            return
+        // 两种连接同时只能有一种：无线正在进行（投屏中）也先停掉——插线、点开始都是有意的切换；
+        // 无线只是扫码等待里时不算挡，由下面的让位逻辑处理。
+        wireless?.takeIf { it.blocksWired }?.let {
+            Log.i(TAG, "无线连接正在进行：先停无线，再开始有线连接（$kind）")
+            it.stop()
         }
         pendingStart = kind
         askNextPermission()

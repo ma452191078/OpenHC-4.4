@@ -105,10 +105,17 @@ class MicCapture(
 
     private class Opened(val record: AudioRecord, val source: String, val rate: Int, val bufferBytes: Int)
 
+    private sealed class OpenResult {
+        class Ready(val opened: Opened) : OpenResult()
+        class Failed(val reason: String, val retryable: Boolean) : OpenResult()
+    }
+
     private val lock = Any()
 
     @Volatile
     private var running = false
+    @Volatile
+    private var closed = false
     private var record: AudioRecord? = null
     private var echo: AcousticEchoCanceler? = null
     private var noise: NoiseSuppressor? = null
@@ -121,37 +128,85 @@ class MicCapture(
             check(!started) { "start 只能调用一次" }
             started = true
         }
-        val opened = open() ?: return false
-        val rec = opened.record
-        val echoState = enableEchoCanceler(rec.audioSessionId)
-        val noiseState = enableNoiseSuppressor(rec.audioSessionId)
-        try {
-            rec.startRecording()
-        } catch (e: RuntimeException) {
-            releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音失败：${e.javaClass.simpleName}：${e.message}"))
-            return false
+        var lastReason = "找不到可用的录音配置"
+        var attempt = 1
+        while (attempt <= START_ATTEMPTS) {
+            if (closed) return false
+            val opened = when (val result = open()) {
+                is OpenResult.Ready -> result.opened
+                is OpenResult.Failed -> {
+                    lastReason = result.reason
+                    if (!result.retryable) {
+                        listener.onEvent(Event.OpenFailed(lastReason))
+                        return false
+                    }
+                    null
+                }
+            }
+            if (opened != null) {
+                val rec = opened.record
+                val echoState = enableEchoCanceler(rec.audioSessionId)
+                val noiseState = enableNoiseSuppressor(rec.audioSessionId)
+                var startError: String? = null
+                try {
+                    rec.startRecording()
+                } catch (e: RuntimeException) {
+                    startError = "开始录音失败：${e.javaClass.simpleName}：${e.message}"
+                }
+                if (startError != null) {
+                    releaseAll(rec)
+                    lastReason = startError
+                } else if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    releaseAll(rec)
+                    lastReason = "开始录音后状态不对（多半被别的应用占着）"
+                } else {
+                    val worker = Thread({ loop(rec, opened.rate) }, "OpenHC-MicCapture")
+                    synchronized(lock) {
+                        if (closed) {
+                            releaseAll(rec)
+                            return false
+                        }
+                        record = rec
+                        running = true
+                        thread = worker
+                    }
+                    listener.onEvent(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState))
+                    worker.start()
+                    return true
+                }
+            }
+            if (attempt >= START_ATTEMPTS) {
+                if (closed) return false
+                val suffix = if (attempt > 1) "（已重试 ${attempt - 1} 次）" else ""
+                listener.onEvent(Event.OpenFailed("$lastReason$suffix"))
+                return false
+            }
+            if (!sleepBeforeRetry(attempt)) return false
+            attempt++
         }
-        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音后状态不对（多半被别的应用占着）"))
-            return false
+        return false
+    }
+
+    private fun sleepBeforeRetry(attempt: Int): Boolean {
+        val deadline = System.nanoTime() + START_RETRY_DELAY_MILLIS * attempt * 1_000_000L
+        while (!closed) {
+            val remainingMillis = (deadline - System.nanoTime()) / 1_000_000L
+            if (remainingMillis <= 0) return true
+            try {
+                Thread.sleep(minOf(remainingMillis, 50L))
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
-        synchronized(lock) {
-            record = rec
-            running = true
-        }
-        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState))
-        val worker = Thread({ loop(rec, opened.rate) }, "OpenHC-MicCapture")
-        thread = worker
-        worker.start()
-        return true
+        return false
     }
 
     /** 停止采集、释放 AudioRecord 和音效，等采集线程退出（最多 [JOIN_MILLIS]）。可以重复调用。 */
     override fun close() {
         val rec: AudioRecord?
         synchronized(lock) {
+            closed = true
             running = false
             rec = record
         }
@@ -171,7 +226,7 @@ class MicCapture(
 
     // 权限由调用方事先检查；没有权限时构造或开始录音会抛异常，下面按开不了处理。
     @SuppressLint("MissingPermission")
-    private fun open(): Opened? {
+    private fun open(): OpenResult {
         val failures = ArrayList<String>()
         for ((source, sourceName) in SOURCES) {
             for (rate in (listOf(format.sampleRate) + CAPTURE_RATES).distinct()) {
@@ -187,16 +242,15 @@ class MicCapture(
                     failures += "$sourceName ${rate}Hz：${e.message}"
                     continue
                 } catch (e: SecurityException) {
-                    listener.onEvent(Event.OpenFailed("没有录音权限"))
-                    return null
+                    return OpenResult.Failed("没有录音权限", retryable = false)
                 }
-                if (rec.state == AudioRecord.STATE_INITIALIZED) return Opened(rec, sourceName, rate, bufferBytes)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) return OpenResult.Ready(Opened(rec, sourceName, rate, bufferBytes))
                 rec.release()
                 failures += "$sourceName ${rate}Hz 初始化失败"
             }
         }
-        listener.onEvent(Event.OpenFailed(failures.joinToString("；")))
-        return null
+        val reason = failures.joinToString("；").ifEmpty { "找不到可用的录音配置" }
+        return OpenResult.Failed(reason, retryable = true)
     }
 
     private fun enableEchoCanceler(session: Int): Boolean? {
@@ -318,6 +372,8 @@ class MicCapture(
         private const val MAX_READ_ERROR_EVENTS = 3
         private const val READ_ERROR_PAUSE_MILLIS = 10L
         private const val JOIN_MILLIS = 1_000L
+        private const val START_ATTEMPTS = 3
+        private const val START_RETRY_DELAY_MILLIS = 200L
 
         /** 电平统计：第一次在 1 秒（50 块）时报，之后每 10 秒（500 块）。 */
         private const val LEVEL_FIRST_CHUNKS = 50L

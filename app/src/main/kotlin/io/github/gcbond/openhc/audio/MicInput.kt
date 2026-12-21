@@ -118,6 +118,7 @@ internal class MicInput(context: Context, private val attemptId: Int) : MicStrea
         }
         val created = MicCapture(format, sink) { event -> Log.i(TAG, "[$attemptId] $event") }
         if (!created.start()) {
+            created.close()
             encoder?.close()
             encoder = null
             return

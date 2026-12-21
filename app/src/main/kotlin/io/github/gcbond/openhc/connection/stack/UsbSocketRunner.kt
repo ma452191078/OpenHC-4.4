@@ -271,7 +271,7 @@ class UsbSocketRunner(
         var loggedFrames = 0L
         var loggedEmptyReads = 0L
         var loggedErrors = 0L
-        var reclaimed = false
+        var reclaimAttempts = 0
         while (running.get()) {
             val count = try {
                 link.receive(buffer, options.usbReadTimeoutMillis)
@@ -295,9 +295,9 @@ class UsbSocketRunner(
                     // 时，它不需要 USB 授权就能直接操作 usbfs，会在收发期间把数据口抢走。
                     // 抢得回来就接着跑，抢不回来才当链路真断了。
                     val errorPort = link as? NtbPortError
-                    if (!reclaimed && errorPort != null && errorPort.reclaim()) {
-                        reclaimed = true
-                        options.log("USB 接口被别的进程抢走过，已重新抢回来，继续收发")
+                    if (errorPort != null && reclaimAttempts < MAX_RECLAIM_ATTEMPTS && errorPort.reclaim()) {
+                        reclaimAttempts++
+                        options.log("USB 接口被别的进程抢走过，已重新抢回来（第 $reclaimAttempts 次），继续收发")
                         consecutiveErrors = 0
                         firstErrorAt = 0L
                         continue
@@ -753,6 +753,9 @@ class UsbSocketRunner(
     companion object {
         /** 发一块 NTB 的超时（毫秒）。 */
         private const val SEND_TIMEOUT_MILLIS = 1_000
+
+        /** 连续出错后最多 reclaim 几次接口：系统应用会反复抢，一次抢不回来不等于链路死了。 */
+        private const val MAX_RECLAIM_ATTEMPTS = 5
 
         /** 结束标记：一个长度为 0 的"帧"。 */
         private val STOP_MARKER = ByteArray(0)

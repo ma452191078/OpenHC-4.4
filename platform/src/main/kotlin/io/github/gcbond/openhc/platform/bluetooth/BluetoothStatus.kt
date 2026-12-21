@@ -15,8 +15,12 @@ object BluetoothStatus {
     }
 
     /** 本机的经典蓝牙适配器；没有蓝牙返回 null。 */
-    fun adapter(context: Context): BluetoothAdapter? =
+    fun adapter(context: Context): BluetoothAdapter? = try {
         (context.applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    } catch (e: RuntimeException) {
+        // 车机蓝牙服务正在重启时可能抛 DeadObjectException；按暂时没有适配器处理，别把界面带崩。
+        null
+    }
 
     fun state(adapter: BluetoothAdapter?): State = when {
         adapter == null -> State.UNSUPPORTED

@@ -108,6 +108,23 @@ class HiCarAuthSessionTest {
     }
 
     @Test
+    fun handshakeAndAuthDataAsJsonObjectAreAccepted() {
+        val store = InMemoryTrustStore()
+        val s = session(store, Vectors.string(Vectors.scenario("pair"), "carSeed"))
+        val phone = "{\"deviceId\":\"${Synthetic.PHONE_ID}\",\"has_pin\":true,\"usb_connection\":true,\"next\":\"1\"}"
+        val first = s.feed(bytes("{\"version\":${JsonPrimitive("P_0@00000000000000")},\"oper_type\":1,\"data\":$phone}"))
+        assertIs<HiCarAuthAction.HandshakeAnswered>(first.last())
+
+        var last: HiCarAuthAction? = null
+        for (m in Vectors.phoneMessages("pair")) {
+            val actions = s.feed(bytes("{\"oper_type\":3,\"data\":$m}"))
+            last = actions.lastOrNull()
+        }
+        assertIs<HiCarAuthAction.Succeeded>(last)
+        assertTrue(s.isFinished)
+    }
+
+    @Test
     fun wrongPinThroughEnvelopes() {
         val s = session(InMemoryTrustStore(), Vectors.string(Vectors.scenario("wrongPin"), "carSeed"))
         s.feed(bytes(handshake(true)))
@@ -209,7 +226,7 @@ class HiCarAuthSessionTest {
             listOf(hiChain), // 握手之前收到认证数据
             listOf(handshake(true), handshake(true)), // 重复握手
             listOf(phoneEnvelope(2, "{}")), // 不支持的 oper_type
-            listOf("{\"oper_type\":1,\"data\":{}}"), // data 不是字符串
+            listOf("{\"oper_type\":1,\"data\":{}}"), // data 是对象，但握手缺少必填字段
             listOf("{\"oper_type\":\"1\",\"data\":\"{}\"}"), // oper_type 不是整数
             listOf("{\"oper_type\":1,\"Data\":\"{}\"}"), // 外层字段名区分大小写
             listOf(phoneEnvelope(1, "[1]")), // data 不是对象

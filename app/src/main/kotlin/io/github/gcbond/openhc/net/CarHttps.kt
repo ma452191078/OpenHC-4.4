@@ -81,7 +81,13 @@ internal object CarHttps {
                 SSLContext.getInstance("TLS")
             }
             sslContext.init(null, arrayOf<TrustManager>(trust), null)
-            conn.sslSocketFactory = sslContext.socketFactory
+            // 4.4/5.0 的 OkHttp 在首次握手失败后会改用 SSLv3 兼容模式重试；BC 1.79 已禁用 SSLv3，
+            // 会再抛 IllegalStateException("No usable protocols enabled")。包装 socket 拦下这次覆盖。
+            conn.sslSocketFactory = if (Build.VERSION.SDK_INT < 22) {
+                Tls12SocketFactory(sslContext.socketFactory)
+            } else {
+                sslContext.socketFactory
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "配置 TLS 失败，退回系统默认：${t.javaClass.simpleName} ${t.message}")
         }
@@ -199,6 +205,14 @@ internal object CarHttps {
         while (current != null && depth < 8) {
             if (current is SSLException || current is GeneralSecurityException) return true
             if (current.javaClass.name.contains("TlsFatalAlert")) return true
+            if (current is IllegalStateException) {
+                val message = current.message.orEmpty()
+                if (message.contains("No usable protocols enabled") ||
+                    message.contains("No usable cipher suites enabled")
+                ) {
+                    return true
+                }
+            }
             current = current.cause
             depth++
         }

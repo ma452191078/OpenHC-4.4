@@ -123,6 +123,11 @@ internal class AudioOutput(
     /** 最近一次收到控制连接上的声音（[AudioStreamInfo.CONTROL_SESSION_ID] 开头的会话）的时刻。 */
     private var lastControlAudioAt = 0L
 
+    /** 最近一次收到任意可播放音频包的时刻：视频断流看门狗用它判断手机是否还在出声。 */
+    @Volatile
+    var lastAudioPacketAtMillis = 0L
+        private set
+
     private data class StreamKey(val dataSessionId: String, val lane: Long, val route: AudioRoute)
 
     /** 一路声音。[sounding] 跟着播放器的「开始出声 / 放空」走，焦点按它算这个用途还在不在响。 */
@@ -231,6 +236,7 @@ internal class AudioOutput(
             }
             val stream = streamFor(packet, stale) ?: return
             if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
+            lastAudioPacketAtMillis = SystemClock.elapsedRealtime()
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(

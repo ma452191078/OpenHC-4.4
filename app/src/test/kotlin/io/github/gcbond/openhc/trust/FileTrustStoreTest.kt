@@ -83,6 +83,24 @@ class FileTrustStoreTest {
     }
 
     @Test
+    fun separateInstancesSeeAndMergeEachOthersPairings() {
+        // 有线、无线控制器各自打开同一个信任库文件。
+        val wired = FileTrustStore.open(dir)
+        val wireless = FileTrustStore.open(dir)
+
+        wired.commitPairing(identity(), peer(phoneA))
+        // 无线实例的扫描发生在有线实例写入之后，不能再用打开时的旧快照。
+        assertNotNull(wireless.findPeer(service, phoneA))
+
+        wireless.commitPairing(identity(), peer(phoneB))
+        val reopened = FileTrustStore.open(dir)
+        assertEquals(2, reopened.peerCount)
+        assertContentEquals(peer(phoneA).publicKey, assertNotNull(reopened.findPeer(service, phoneA)).publicKey)
+        assertContentEquals(peer(phoneB).publicKey, assertNotNull(reopened.findPeer(service, phoneB)).publicKey)
+        assertNotNull(wired.findPeer(service, phoneB))
+    }
+
+    @Test
     fun leftoverTempFileFromAnInterruptedWriteIsIgnoredAndRemoved() {
         FileTrustStore.open(dir).commitPairing(identity(), peer(phoneA))
         // 上次写到一半（改名之前）断电：临时文件是残缺的，原文件没动过。

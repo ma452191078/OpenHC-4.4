@@ -6,6 +6,7 @@ import io.github.gcbond.openhc.core.auth.hichain.exactString
 import io.github.gcbond.openhc.core.auth.hichain.strictInt
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.common.identity.AuthServiceIdentity
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -19,6 +20,7 @@ import java.security.SecureRandom
  * 之后这条连接上的字节全部交给本类（[feed]），本类返回要写回同一条连接的字节（[HiCarAuthAction.Send]）。
  * 消息格式：
  * - 手机 → 车机 `oper_type=1` 设备握手：`data` 是 JSON 字符串，内含 `deviceId`、`has_pin`、`usb_connection` 等；
+ *   部分手机系统版本会把 `data` 直接发成 JSON 对象（而不是字符串里的 JSON 文本），两种形式都接受；
  * - 车机 → 手机 `oper_type=1` 应答：`version, discover_type, oper_type, data` + `usb_connection`；
  *   有线首次配对再加 `pin_code`（6 位数字字符串），无线不带（手机从二维码或用户输入拿到连接码）；
  *   `data` 是车机信息（值全是字符串）的 JSON 文本；
@@ -79,7 +81,14 @@ class HiCarAuthSession(
     internal fun onJsonMessage(text: String): List<HiCarAuthAction> {
         val root = parseJsonObject(text, "认证外层消息")
         val operType = root["oper_type"].strictInt() ?: throw MalformedMessageException("缺少整数 oper_type")
-        val data = root.exactString("data") ?: throw MalformedMessageException("缺少字符串 data")
+        // 手机 HiCar 较新版本曾把 data 从“JSON 字符串”改成直接发 JSON 对象。
+        // 认证库只关心 JSON 文本，因此对象/数组在这里转回紧凑 JSON 文本；数字/布尔/null 仍然拒绝。
+        val dataElement = root["data"] ?: throw MalformedMessageException("缺少 data")
+        val data = when {
+            dataElement is JsonPrimitive && dataElement.isString -> dataElement.content
+            dataElement is JsonObject || dataElement is JsonArray -> CompactJson.write(dataElement)
+            else -> throw MalformedMessageException("data 必须是字符串或 JSON 对象")
+        }
         return when (operType) {
             OPER_HANDSHAKE -> onHandshake(root, data)
             OPER_HICHAIN -> onHiChain(data)

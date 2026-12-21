@@ -39,13 +39,13 @@
     <!-- 开始不了的原因 -->
     <string name="wireless_notice_bt_address">没有读到车机蓝牙地址。请在「设置」里填写（可在手机已配对的本车机详情中查看）。</string>
     <string name="wireless_notice_bt_unsupported">没有检测到可用的车机蓝牙。若车机支持数据线连接，可在「设置」中启用有线连接。</string>
+    <string name="wireless_notice_bt_enable_failed">打开蓝牙失败，请稍后重试，或在系统设置中手动打开蓝牙。</string>
     <string name="wireless_notice_bt_off">无线连接需要使用蓝牙。请点下方「打开蓝牙」，完成后再开始连接。</string>
     <string name="wireless_notice_hotspot_unsupported">当前系统版本无法开启本地热点。请改用数据线连接手机。</string>
     <string name="wireless_notice_permissions">需要权限：%1$s。请点「授权」并允许。</string>
     <string name="wireless_notice_permissions_permanent">需要权限：%1$s。系统不再弹框，请点「去系统设置」开启。</string>
     <string name="wireless_notice_precise_location">请选「精确位置」：开热点需要（不读取位置）。</string>
     <string name="wireless_notice_wired_active">有线连接进行中，请先停止有线再试无线。</string>
-    <string name="wireless_notice_wireless_active">无线连接进行中，请先停止无线再试有线。</string>
     <string name="wireless_notice_ended">上次无线连接结束：%1$s</string>
     <string name="wireless_perm_bluetooth">附近的设备（蓝牙）</string>
     <string name="wireless_perm_nearby_wifi">附近的 WiFi 设备</string>

@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
+import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.media.DisplayRefreshRate
 import io.github.gcbond.openhc.platform.wifi.MacText
 
@@ -37,7 +38,7 @@ internal object DeviceInfo {
             Log.i(TAG, "[蓝牙地址] 设置表 bluetooth_address 读到 ${MacText.mask(fromSetting)}")
             return fromSetting
         }
-        val fromAdapter = adapterBluetoothAddress()
+        val fromAdapter = adapterBluetoothAddress(context)
         Log.i(
             TAG,
             "[蓝牙地址] 系统属性和设置表都没读到；蓝牙适配器（SDK ${Build.VERSION.SDK_INT}）" +
@@ -75,15 +76,15 @@ internal object DeviceInfo {
     @Suppress("DEPRECATION")
     // 已按 SDK 分流并捕获 SecurityException；LOCAL_MAC_ADDRESS 是系统权限，普通应用拿不到，这里只是尽力读取。
     @SuppressLint("MissingPermission")
-    private fun adapterBluetoothAddress(): String? {
+    private fun adapterBluetoothAddress(context: Context): String? {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
             Log.i(TAG, "[蓝牙地址] SDK ${android.os.Build.VERSION.SDK_INT} ≥ 23，不读适配器地址（系统只给占位值）")
             return null
         }
         return try {
-            val adapter = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+            val adapter = BluetoothStatus.adapter(context)
             if (adapter == null) {
-                Log.w(TAG, "[蓝牙地址] getDefaultAdapter() 返回 null：这台机器没有蓝牙适配器")
+                Log.w(TAG, "[蓝牙地址] 蓝牙适配器不可用：这台机器没有蓝牙，或蓝牙服务暂时断开")
                 null
             } else {
                 Log.i(TAG, "[蓝牙地址] 适配器状态 ${adapter.state}（12 开，10 关）")

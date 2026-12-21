@@ -517,6 +517,27 @@ class WirelessReceiverSessionTest {
     }
 
     @Test
+    fun repeatedNegotiationResendsConnectionInfo() {
+        val d = Driver()
+        d.toWifiListening()
+        d.listening(SessionChannel.CONTROL, 40100)
+        assertEquals(
+            listOf("rfcomm-write BLUETOOTH_CONTROL info", "event ConnectionInfoSent(40100，信道 149)"),
+            d.btData(WirelessChannel.BLUETOOTH_CONTROL, "mac"),
+        )
+        // 手机在等入网时重发协商/确认：回同一频率，并把连接串再发一遍；事件不重复报。
+        assertEquals(
+            listOf("diag", "rfcomm-write BLUETOOTH_CONTROL dc:5745", "rfcomm-write BLUETOOTH_CONTROL info"),
+            d.btData(WirelessChannel.BLUETOOTH_CONTROL, "nego"),
+        )
+        assertEquals(
+            listOf("diag", "rfcomm-write BLUETOOTH_CONTROL info"),
+            d.btData(WirelessChannel.BLUETOOTH_CONTROL, "confirm"),
+        )
+        assertEquals(1, d.outputs.count { it is WirelessEvent.ConnectionInfoSent })
+    }
+
+    @Test
     fun authSubchannelRequests() {
         val d = Driver()
         d.start()
@@ -645,14 +666,14 @@ class WirelessReceiverSessionTest {
         val d = Driver()
         d.toWifiListening()
         d.listening(SessionChannel.CONTROL, 40100)
-        assertEquals(21_000L, d.session.nextTickAtMillis)
-        assertEquals(emptyList(), d.tick(20_999))
+        assertEquals(31_000L, d.session.nextTickAtMillis)
+        assertEquals(emptyList(), d.tick(30_999))
         assertEquals(
             listOf(
                 "close CONTROL", "close CONTROL.listener", "rfcomm-close BLUETOOTH_AUTH", "rfcomm-close BLUETOOTH_CONTROL",
                 "wifi-stop", "event Ended(手机加入 WiFi失败（手机没在时限内连上车机 WiFi 上的端口）)",
             ),
-            d.tick(21_000),
+            d.tick(31_000),
         )
         // 手机按时连上就不再计时（只剩内嵌编排器的握手计时）。
         val ok = Driver()
@@ -792,6 +813,51 @@ class WirelessReceiverSessionTest {
         )
         assertNull(d.session.nextTickAtMillis?.takeIf { it < d.now + d.config.timeouts.networkStartMillis - 1 })
         assertTrue(d.outputs.none { it is WirelessEvent.Ended })
+    }
+
+    @Test
+    fun reconnectRetriesHandshakeTimeout() {
+        val d = Driver()
+        d.startReconnect()
+        d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
+        d.layers.bluetooth.nextTickAtMillis = 6_000
+        d.layers.bluetooth.onTickHandler = { now -> if (now >= 6_000) listOf(BluetoothOutput.HandshakeTimedOut) else emptyList() }
+        assertEquals(6_000L, d.session.nextTickAtMillis)
+        assertEquals(
+            listOf("diag", "rfcomm-close BLUETOOTH_CONTROL", "rfcomm-connect BLUETOOTH_CONTROL $controlUuid 按 SDP"),
+            d.tick(6_000),
+        )
+        assertFalse(d.session.isEnded)
+        // 第二次连上后手机正常应答，流程继续。
+        d.layers.bluetooth.onTickHandler = { emptyList() }
+        d.layers.bluetooth.nextTickAtMillis = 12_000
+        assertEquals(
+            listOf("event PhoneBluetoothConnected(地址不显示)", "rfcomm-write BLUETOOTH_CONTROL bt-connect-id"),
+            d.btConnected(WirelessChannel.BLUETOOTH_CONTROL),
+        )
+        assertEquals(
+            listOf("event BluetoothHandshakeCompleted(加密=true)", "rfcomm-write BLUETOOTH_CONTROL authreq"),
+            d.btData(WirelessChannel.BLUETOOTH_CONTROL, "hs"),
+        )
+    }
+
+    @Test
+    fun reconnectGivesUpAfterHandshakeRetries() {
+        val d = Driver()
+        d.startReconnect()
+        d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
+        d.layers.bluetooth.onTickHandler = { listOf(BluetoothOutput.HandshakeTimedOut) }
+        d.layers.bluetooth.nextTickAtMillis = 6_000
+        d.tick(6_000)
+        assertFalse(d.session.isEnded)
+        d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
+        d.layers.bluetooth.nextTickAtMillis = 12_000
+        d.tick(12_000)
+        assertFalse(d.session.isEnded)
+        d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
+        d.layers.bluetooth.nextTickAtMillis = 18_000
+        d.tick(18_000)
+        assertEquals("蓝牙控制通道失败（连上后 5 秒内握手没完成）", d.ended().toString())
     }
 
     @Test

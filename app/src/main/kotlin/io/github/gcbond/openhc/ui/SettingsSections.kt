@@ -3,7 +3,6 @@ package io.github.gcbond.openhc.ui
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.bluetooth.BluetoothAdapter
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -36,6 +35,7 @@ import io.github.gcbond.openhc.dim.DimMediaInfo
 import io.github.gcbond.openhc.platform.media.AudioPreview
 import io.github.gcbond.openhc.platform.media.AudioStreamChoice
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.platform.net.VpnConsent
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.AudioPreferences
@@ -534,8 +534,7 @@ internal class DeviceManagerSection(private val context: Context) : LinearLayout
     private fun deviceName(device: WirelessPreferences.PairedDevice): String {
         device.name?.takeIf { it.isNotBlank() }?.let { return it }
         return try {
-            @Suppress("DEPRECATION")
-            BluetoothAdapter.getDefaultAdapter()
+            BluetoothStatus.adapter(context)
                 ?.getRemoteDevice(device.address)
                 ?.name
                 ?.takeIf { it.isNotBlank() }
