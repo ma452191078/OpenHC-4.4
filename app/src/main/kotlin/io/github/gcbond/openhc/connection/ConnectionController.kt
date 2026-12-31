@@ -718,7 +718,7 @@ class ConnectionController(context: Context) {
             if (current.metadataGranted || current.tearingDown || attempt !== current) return@postDelayed
             val request = hicarMetadataRequest(current.identity.host.fullModel)
             for (module in HICAR_METADATA_MODULES) {
-                Log.i(TAG, "第 ${current.id} 次连接：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次）")
+                Log.i(TAG, "第 ${current.id} 次连接：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次），原文=${String(request, Charsets.UTF_8)}")
                 current.post { current.session.sendDeviceData(module, HICAR_TYPE_METADATA_ABILITY, request) }
             }
             requestHiCarMetadata(current, step + 1)

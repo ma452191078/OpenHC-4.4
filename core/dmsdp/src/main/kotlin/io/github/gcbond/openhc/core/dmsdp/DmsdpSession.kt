@@ -56,6 +56,7 @@ class DmsdpSession(
     // 扬声器的 2102 要看连上的是哪台手机，所以在回服务声明时才问扬声器（它在下面才建，用到时早已建好）。
     private val devices = DeviceMessageHandler(config) { speaker?.declaredProfile() ?: "" }
     private val files = config.fileShare?.let { IncomingFileTransfer(config, it) }
+    private val hardwareReply = HardwareManagementReply(config.localIp, config.phoneIp, config.host.fullModel)
     private val speaker = config.speaker?.let {
         SpeakerSession(it, cipher, audioListener, ::sendSpeakerText) { nextCSeq++ }
     }
@@ -577,6 +578,17 @@ class DmsdpSession(
                     out = out,
                 )
                 if (!handled) out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+            }
+            // 未开启文件分享时，type 17 的 cmdId 1/2 硬件与网络查询按官方 HardwareManagerImpl 回包（每会话各回一次）。
+            record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT && files == null -> {
+                val outcome = hardwareReply.handle(record.data)
+                val reply = outcome.reply
+                if (reply != null) {
+                    sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, reply.second, out)
+                    out.event(DmsdpEvent.HardwareManagementReplied(reply.first))
+                } else if (!outcome.recognized) {
+                    out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+                }
             }
             else -> out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
         }

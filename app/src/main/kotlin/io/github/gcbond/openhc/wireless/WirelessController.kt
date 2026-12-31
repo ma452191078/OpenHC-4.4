@@ -1454,7 +1454,7 @@ class WirelessController(
             if (current.metadataGranted || current.finished || current !== attempt) return@postDelayed
             val request = hicarMetadataRequest(current.host.fullModel)
             for (module in HICAR_METADATA_MODULES) {
-                Log.i(TAG, "无线 #${current.id}：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次）")
+                Log.i(TAG, "无线 #${current.id}：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次），原文=${String(request, Charsets.UTF_8)}")
                 current.runner.submit { current.bridge.sendDeviceData(module, HICAR_TYPE_METADATA_ABILITY, request) }
             }
             requestHiCarMetadata(current, step + 1)

@@ -239,6 +239,11 @@ sealed class DmsdpEvent : DmsdpOutput {
         override fun toString() = "手机记录 module=$module type=$type $size 字节：$text"
     }
 
+    /** 车机已回复手机 type 17 硬件管理查询（[cmdId] 为 `"1"` 硬件摘要或 `"2"` 网络 IP）。 */
+    class HardwareManagementReplied(val cmdId: String) : DmsdpEvent() {
+        override fun toString() = "HardwareManagementReplied(cmdId=$cmdId)"
+    }
+
     /** 手机来要品牌图标（type 502），已把 [size] 字节的 PNG 原样回给它。 */
     class BrandIconReplied(val module: Long, val size: Int) : DmsdpEvent() {
         override fun toString() = "品牌图标已回传 module=$module $size 字节"

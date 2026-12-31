@@ -2,6 +2,8 @@ package io.github.gcbond.openhc.core.dmsdp
 
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.common.toHex
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -336,6 +338,45 @@ class ControlSessionTest {
         assertEquals(1L, event.module)
         assertEquals(json, String(event.data, Charsets.UTF_8))
         assertTrue(out.sends(DmsdpChannel.CONTROL).isEmpty(), "弹窗类 531 由上层选定按钮后再回 MessageDataResp")
+    }
+
+    @Test
+    fun hardwareManagement17RepliesOncePerCommandAndLeavesFileCommandsUnhandled() {
+        val (session, _) = encryptedSession()
+        fun sendsOf(out: List<DmsdpOutput>): List<String> =
+            out.sends(DmsdpChannel.CONTROL).map { frame ->
+                val record = DeviceRecords.parseAll(phone.openControlFrame(frame)).single()
+                assertEquals(1L, record.module)
+                assertEquals(17, record.type)
+                String(record.data, Charsets.UTF_8)
+            }
+
+        // cmdId 1：先发 JSON 再发旧格式 1 字节 ASCII '1'，只应回复一次。
+        val first1 = session.feed(DmsdpChannel.CONTROL, phone.encryptedRecord(1, 17, "{\"cmdId\":\"1\",\"version\":\"2.0\"}".toByteArray()))
+        val reply1 = sendsOf(first1)
+        assertEquals(1, reply1.size)
+        val obj1 = io.github.gcbond.openhc.core.common.codec.JsonCodec.parseObject(reply1.single(), "reply1")
+        assertEquals("1", obj1.getValue("cmdId").jsonPrimitive.content)
+        val hash = obj1.getValue("hash").jsonPrimitive.content
+        assertEquals(64, hash.length)
+        assertTrue(hash.all { it in '0'..'9' || it in 'A'..'F' })
+        assertTrue(first1.any { it is DmsdpEvent.HardwareManagementReplied && it.cmdId == "1" })
+
+        val dup1 = session.feed(DmsdpChannel.CONTROL, phone.encryptedRecord(1, 17, byteArrayOf('1'.code.toByte())))
+        assertTrue(sendsOf(dup1).isEmpty(), "同一连接内 cmdId=1 不重复回复")
+        assertTrue(dup1.none { it is DmsdpEvent.UnhandledDeviceData }, "已处理的命令不再作为未处理消息交出")
+
+        // cmdId 2：回网络 IP（车机 IP 与手机 IP）。
+        val first2 = session.feed(DmsdpChannel.CONTROL, phone.encryptedRecord(1, 17, byteArrayOf('2'.code.toByte())))
+        val reply2 = sendsOf(first2).single()
+        val obj2 = io.github.gcbond.openhc.core.common.codec.JsonCodec.parseObject(reply2, "reply2").getValue("info").jsonObject
+        assertEquals(Synthetic.LOCAL_IP, obj2.getValue("carIp").jsonPrimitive.content)
+        assertEquals(Synthetic.PHONE_IP, obj2.getValue("phoneIp").jsonPrimitive.content)
+
+        // 未启用文件分享时，文件端口命令 cmdId=7 不代答，原样交未处理事件。
+        val fileCmd = session.feed(DmsdpChannel.CONTROL, phone.encryptedRecord(1, 17, "{\"cmdId\":\"7\",\"port\":40100}".toByteArray()))
+        assertTrue(sendsOf(fileCmd).isEmpty())
+        assertTrue(fileCmd.any { it is DmsdpEvent.UnhandledDeviceData })
     }
 
     @Test
