@@ -14,8 +14,8 @@ import javax.crypto.spec.SecretKeySpec
  * 515/517 等 5xx 元数据在新版手机 HiCar 里不走 DMSDP `$` 设备记录，而是走这条独立 TCP（手机监听端口，
  * 经 `module=1, type=17` 的 `cmdId="5"` 把端口通告给车机，车机主动连接）。
  *
- * 线上格式与官方 `SocketDataChannel` / `MsgBody` / `MsgCryptTool` 一致：
- * `type(BE32) ‖ len(BE32) ‖ 载荷(len 字节)`，其中 `len` 是加密后的长度；
+ * 线上格式（真机首字节实测 `03 02 00 00` 即 515）：
+ * `type(LE32) ‖ len(LE32) ‖ 载荷(len 字节)`，其中 `len` 是加密后的载荷字节数；
  * 载荷为 `IV(12 字节) ‖ AES-128-GCM 密文+16 字节认证标签`，密钥就是 16 字节 DMSDP 会话密钥。
  *
  * 本类只做字节处理，不碰 socket；内部缓存跨 feed 的不完整帧。不是线程安全的。
@@ -51,8 +51,8 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
         val result = ArrayList<Decoded>()
         var pos = 0
         while (merged.size - pos >= 8) {
-            val type = readBe32(merged, pos)
-            val bodyLen = readBe32(merged, pos + 4)
+            val type = readLe32(merged, pos)
+            val bodyLen = readLe32(merged, pos + 4)
             if (type <= 0 || bodyLen < MIN_BODY_BYTES || bodyLen > MAX_BODY_BYTES) {
                 throw DecodeException("元数据帧头非法：type=$type, len=$bodyLen")
             }
@@ -66,7 +66,7 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
         return result
     }
 
-    /** 加密并封装一条帧：`type(BE32) ‖ len(BE32) ‖ IV(12) ‖ 密文+tag`。 */
+    /** 加密并封装一条帧：`type(LE32) ‖ len(LE32) ‖ IV(12) ‖ 密文+tag`。 */
     fun encode(type: Int, plain: ByteArray): ByteArray {
         require(type > 0) { "type 必须为正数: $type" }
         val encrypted = try {
@@ -79,8 +79,8 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
             throw IllegalStateException("元数据帧加密失败", e)
         }
         val out = ByteArray(8 + encrypted.size)
-        writeBe32(type, out, 0)
-        writeBe32(encrypted.size, out, 4)
+        writeLe32(type, out, 0)
+        writeLe32(encrypted.size, out, 4)
         System.arraycopy(encrypted, 0, out, 8, encrypted.size)
         return out
     }
@@ -127,17 +127,18 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
             return port.takeIf { it in 1..0xFFFF }
         }
 
-        internal fun readBe32(bytes: ByteArray, offset: Int): Int =
-            ((bytes[offset].toInt() and 0xFF) shl 24) or
-                ((bytes[offset + 1].toInt() and 0xFF) shl 16) or
-                ((bytes[offset + 2].toInt() and 0xFF) shl 8) or
-                (bytes[offset + 3].toInt() and 0xFF)
+        /** 线上帧头为小端 LE32（实测首字节 `03 02 00 00` 即 515）。 */
+        internal fun readLe32(bytes: ByteArray, offset: Int): Int =
+            (bytes[offset].toInt() and 0xFF) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 3].toInt() and 0xFF) shl 24)
 
-        internal fun writeBe32(value: Int, out: ByteArray, offset: Int) {
-            out[offset] = ((value ushr 24) and 0xFF).toByte()
-            out[offset + 1] = ((value ushr 16) and 0xFF).toByte()
-            out[offset + 2] = ((value ushr 8) and 0xFF).toByte()
-            out[offset + 3] = (value and 0xFF).toByte()
+        internal fun writeLe32(value: Int, out: ByteArray, offset: Int) {
+            out[offset] = (value and 0xFF).toByte()
+            out[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+            out[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+            out[offset + 3] = ((value ushr 24) and 0xFF).toByte()
         }
     }
 }
