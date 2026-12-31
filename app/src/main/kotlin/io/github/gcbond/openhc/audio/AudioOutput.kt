@@ -487,10 +487,9 @@ internal class AudioOutput(
                     }
                     Log.i(
                         TAG,
-                        "[$attemptId] [音频监控][压低来源] 原始PCM %.1fdBFS$ratioText，车机音轨音量 %.2f，补偿增益 %.2f" +
-                            "（增益前数据），手机要焦点=${s.phoneFocusWants}，导航流在响=${s.navSounding}，$verdict".format(
-                                dbfs(s.amplitude), s.trackVolume, s.compensation,
-                            ),
+                        "[$attemptId] [音频监控][压低来源] 原始PCM ${dbfs(s.amplitude)}dBFS$ratioText，" +
+                            "车机音轨音量 ${"%.2f".format(s.trackVolume)}，补偿增益 ${"%.2f".format(s.compensation)}" +
+                            "（增益前数据），手机要焦点=${s.phoneFocusWants}，导航流在响=${s.navSounding}，$verdict",
                     )
                 }
                 is AudioDuckMonitor.Event.Ended -> {
@@ -593,7 +592,7 @@ internal class AudioOutput(
         null
     }
 
-    private fun dbfs(amplitude: Float): Double = 20 * kotlin.math.log10(amplitude.coerceAtLeast(1e-6f).toDouble())
+    private fun dbfs(amplitude: Float): String = "%.1f".format(20 * kotlin.math.log10(amplitude.coerceAtLeast(1e-6f).toDouble()))
 
     /**
      * 手机的焦点消息交给焦点控制，带着手机要的焦点类型（不分流的手机播报导航时要的是「短暂、压低别人」，
