@@ -879,7 +879,7 @@ internal class AudioSection(
         addStreamRow(group, AudioUsage.NAVIGATION, R.string.settings_audio_navigation_stream, R.string.settings_audio_navigation_stream_hint)
         addStreamRow(group, AudioUsage.MEDIA, R.string.settings_audio_media_stream, R.string.settings_audio_media_stream_hint)
 
-        // 导航播报压低音乐：默认开（系统标准做法）；关掉后播报与音乐、视频同音量共存。
+        // 导航播报保持音乐音量：默认关（不为音乐加增益）；开启时播报对音乐加补偿增益。
         group.addRowView(
             switchRow(
                 context,
