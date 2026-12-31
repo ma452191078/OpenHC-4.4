@@ -120,6 +120,9 @@ class ReceiverSession internal constructor(
     /** 麦克风数据会话的监听；它接受的连接（手机连进来）是 [Endpoint.accept]。 */
     private var micListener: Endpoint? = null
 
+    /** 元数据独立 TCP 通道（车机主动连手机 SocketDataChannel 的服务端口）。 */
+    private var metadataConn: Endpoint? = null
+
     private var nearby: NearbyLayer? = null
     private var auth: AuthLayer? = null
     private var dmsdp: DmsdpLayer? = null
@@ -263,6 +266,11 @@ class ReceiverSession internal constructor(
         val ep = endpoints[id] ?: return@session
         if (ep.kind != Kind.TCP || ep.state != State.OPENING) return@session
         ep.state = State.OPEN
+        if (ep === metadataConn) {
+            val layer = checkNotNull(dmsdp)
+            handleDmsdp(call(SessionLayer.DMSDP) { layer.onConnected(DmsdpChannel.METADATA, nowMillis) }, out)
+            return@session
+        }
         val hs = hisight ?: return@session
         when (ep) {
             hisightControl -> handleHiSight(call(SessionLayer.HISIGHT) { hs.start() }, out)
@@ -296,6 +304,7 @@ class ReceiverSession internal constructor(
                 dmsdpControl -> feedDmsdp(DmsdpChannel.CONTROL, data, offset, length, nowMillis, out)
                 audioListener?.accept -> feedDmsdp(DmsdpChannel.AUDIO, data, offset, length, nowMillis, out)
                 micListener?.accept -> feedDmsdp(DmsdpChannel.MIC, data, offset, length, nowMillis, out)
+                metadataConn -> feedDmsdp(DmsdpChannel.METADATA, data, offset, length, nowMillis, out)
                 hisightControl -> {
                     val hs = checkNotNull(hisight)
                     val wallClock = config.wallClock()
@@ -366,6 +375,11 @@ class ReceiverSession internal constructor(
             // 麦克风连接被手机关掉同样只影响麦克风。
             micListener?.accept ->
                 handleDmsdp(call(SessionLayer.DMSDP) { checkNotNull(dmsdp).onClosed(DmsdpChannel.MIC, nowMillis) }, out)
+            // 元数据通道断开只关闭重连这一条通道，不影响投屏。
+            metadataConn -> {
+                metadataConn = null
+                handleDmsdp(call(SessionLayer.DMSDP) { checkNotNull(dmsdp).onClosed(DmsdpChannel.METADATA, nowMillis) }, out)
+            }
         }
     }
 
@@ -380,7 +394,16 @@ class ReceiverSession internal constructor(
             onMicIoError(ep, message, nowMillis, out)
             return@session
         }
-        // 除音频、麦克风以外，任何一条还在用的连接、监听或 UDP 出错都结束整个会话。
+        if (ep === metadataConn) {
+            closeMetadata(out)
+            diag(SessionLayer.SESSION, "元数据通道连接异常（$message），只影响元数据并稍后重试", out)
+            val layer = dmsdp
+            if (layer != null) {
+                handleDmsdp(call(SessionLayer.DMSDP) { layer.onClosed(DmsdpChannel.METADATA, nowMillis) }, out)
+            }
+            return@session
+        }
+        // 除音频、麦克风、元数据通道以外，任何一条还在用的连接、监听或 UDP 出错都结束整个会话。
         finish(EndReason.NetworkError(ep.channel, message), out)
     }
 
@@ -611,7 +634,19 @@ class ReceiverSession internal constructor(
                     dmsdpControl = opened.accept
                 }
                 is DmsdpAction.OpenKeepAliveSocket -> openKeepAlive(o.remotePort, out)
-                is DmsdpAction.Connect -> diag(SessionLayer.DMSDP, "文件分享没有启用，忽略连接请求（${o.channel}）", out)
+                is DmsdpAction.Connect -> {
+                    if (o.channel == DmsdpChannel.METADATA) {
+                        val phoneHost = dmsdpControl?.remoteHost ?: dmsdpConn?.remoteHost
+                        if (phoneHost != null) {
+                            closeMetadata(out)
+                            metadataConn = connect(SessionChannel.METADATA, phoneHost, o.port, out)
+                        } else {
+                            diag(SessionLayer.SESSION, "还没有手机对端地址，忽略元数据通道连接请求", out)
+                        }
+                    } else {
+                        diag(SessionLayer.DMSDP, "文件分享没有启用，忽略连接请求（${o.channel}）", out)
+                    }
+                }
                 is DmsdpAction.Close -> close(dmsdpEndpoint(o.channel), out)
                 is DmsdpAction.OpenAudioListeners -> openAudioListeners(o.transport == AudioTransport.UDP, out)
                 DmsdpAction.CloseAudioTransport -> closeAudio(out)
@@ -659,6 +694,12 @@ class ReceiverSession internal constructor(
         DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> null
         DmsdpChannel.AUDIO -> audioListener?.accept
         DmsdpChannel.MIC -> micListener?.accept
+        DmsdpChannel.METADATA -> metadataConn
+    }
+
+    private fun closeMetadata(out: Out) {
+        close(metadataConn, out)
+        metadataConn = null
     }
 
     // ---------------- 音频数据会话 ----------------
@@ -881,6 +922,7 @@ class ReceiverSession internal constructor(
             hisightControl, video, remote,
             audioListener?.accept, audioListener,
             micListener?.accept, micListener,
+            metadataConn,
             keepAlive, dmsdpControl, dmsdpControlListener, dmsdpConn, dmsdpListener,
             authConn, authListener,
             control, controlListener,

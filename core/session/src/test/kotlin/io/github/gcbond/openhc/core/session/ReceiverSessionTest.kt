@@ -643,6 +643,34 @@ class ReceiverSessionTest {
     }
 
     @Test
+    fun metadataSocketConnectsToPhoneIpAndIoErrorsDoNotEndSession() {
+        val d = Driver()
+        d.toDeviceReady()
+        d.layers.dmsdp.onFeed = { channel, text ->
+            if (channel == DmsdpChannel.CONTROL && text == "meta") {
+                listOf(DmsdpAction.Connect(DmsdpChannel.METADATA, 39102))
+            } else {
+                emptyList()
+            }
+        }
+        val out = d.record(d.session.onData(d.idOf(SessionChannel.DMSDP_CONTROL), "metax".bytes(), 0, 4, d.now))
+        val connect = d.connects[SessionChannel.METADATA]
+        assertTrue(connect != null)
+        assertEquals(Synthetic.PHONE_IP, connect.host)
+        assertEquals(39102, connect.port)
+        assertTrue(out.none { it.startsWith("event Ended") })
+
+        // 元数据连接建立（投屏尚未开始时也能连）并正常通知 dmsdp。
+        d.connected(SessionChannel.METADATA)
+        assertTrue("dmsdp.onConnected(METADATA)" in d.layers.calls)
+
+        // 元数据 socket 的 I/O 错误只关闭这一条连接并通知 onClosed，不结束会话。
+        val errOut = d.ioError(SessionChannel.METADATA)
+        assertTrue(errOut.none { it.startsWith("event Ended") })
+        assertTrue("dmsdp.onClosed(METADATA)" in d.layers.calls)
+    }
+
+    @Test
     fun peerTeardownWhenProjectionLayerIsAlreadyEndedDoesNotCallShutdown() {
         val d = Driver()
         d.toPlaying()

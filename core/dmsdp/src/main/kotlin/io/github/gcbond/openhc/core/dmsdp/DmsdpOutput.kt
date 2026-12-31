@@ -23,6 +23,9 @@ enum class DmsdpChannel {
 
     /** 麦克风数据 TCP：手机连车机在麦克风 SETUP 的 200 里给的 server_port；车机发、手机收。 */
     MIC,
+
+    /** 元数据 Socket TCP（SocketDataChannel）：手机监听端口并经 type 17 cmdId 5 通告，车机主动连接。 */
+    METADATA,
 }
 
 /** 保活方式：由手机在加密选择请求里最终决定。 */
@@ -283,6 +286,11 @@ sealed class DmsdpEvent : DmsdpOutput {
         val data: ByteArray = data.copyOf()
 
         override fun toString() = "MessageMetadata(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
+    }
+
+    /** 元数据独立 TCP 通道（SocketDataChannel）的连接/解析状态说明，供诊断日志记录。 */
+    class MetadataSocketNote(val text: String) : DmsdpEvent() {
+        override fun toString() = "元数据通道：$text"
     }
 
     // ---------- 音频数据会话（详情经 [io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener] 交出）----------

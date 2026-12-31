@@ -42,6 +42,9 @@ enum class SessionChannel(val label: String) {
 
     /** 麦克风数据 TCP：手机连车机为麦克风 SETUP 开的端口；车机往上写声音。 */
     MIC("麦克风数据连接"),
+
+    /** 元数据 Socket TCP（SocketDataChannel）：手机监听端口，车机主动连接接收 515/517。 */
+    METADATA("元数据通道"),
 }
 
 /** 出事件或出错的那一层。 */

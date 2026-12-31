@@ -57,6 +57,10 @@ class DmsdpSession(
     private val devices = DeviceMessageHandler(config) { speaker?.declaredProfile() ?: "" }
     private val files = config.fileShare?.let { IncomingFileTransfer(config, it) }
     private val hardwareReply = HardwareManagementReply(config.localIp, config.phoneIp, config.host.fullModel)
+    private val metadataSocket = MetadataSocketChannel(sessionKey)
+    private var metadataState = MetadataState.IDLE
+    private var metadataPort: Int? = null
+    private var metadataRetryAt: Long? = null
     private val speaker = config.speaker?.let {
         SpeakerSession(it, cipher, audioListener, ::sendSpeakerText) { nextCSeq++ }
     }
@@ -89,6 +93,7 @@ class DmsdpSession(
     private var closed = false
 
     private enum class ControlState { NOT_CONNECTED, PLAINTEXT, ENCRYPTED, CLOSED }
+    private enum class MetadataState { IDLE, CONNECTING, OPEN }
 
     /** 控制连接是否已切到加密。 */
     val isEncrypted: Boolean get() = controlState == ControlState.ENCRYPTED
@@ -103,11 +108,8 @@ class DmsdpSession(
                 null
             }
             val fileDeadline = files?.nextDeadlineMillis
-            return when {
-                keepAlive == null -> fileDeadline
-                fileDeadline == null -> keepAlive
-                else -> minOf(keepAlive, fileDeadline)
-            }
+            val metadataDeadline = metadataRetryAt
+            return listOfNotNull(keepAlive, fileDeadline, metadataDeadline).minOrNull()
         }
 
     /** 喂入 [channel] 上收到的一段字节（半包、粘包都可以）。 */
@@ -128,6 +130,7 @@ class DmsdpSession(
                 requireFiles().feed(channel, data, offset, length, nowMillis, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.feed(data, offset, length, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.feed(length, out) }
+            DmsdpChannel.METADATA -> feedMetadata(data, offset, length, nowMillis, out)
         }
         return out.list
     }
@@ -162,6 +165,12 @@ class DmsdpSession(
             DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> requireFiles().onConnected(channel, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onConnected(nowMillis, out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onConnected(nowMillis, out) }
+            DmsdpChannel.METADATA -> {
+                metadataState = MetadataState.OPEN
+                metadataRetryAt = null
+                metadataSocket.reset()
+                out.event(DmsdpEvent.MetadataSocketNote("已连上手机元数据服务端口（${metadataPort ?: "?"}），等待 515/517 推送"))
+            }
         }
         return out.list
     }
@@ -189,6 +198,15 @@ class DmsdpSession(
             DmsdpChannel.FILE_CONTROL, DmsdpChannel.FILE_DATA -> files?.onClosed(channel, out)
             DmsdpChannel.AUDIO -> audioQuietly(out) { speaker?.onClosed(out) }
             DmsdpChannel.MIC -> audioQuietly(out) { mic?.onClosed(out) }
+            DmsdpChannel.METADATA -> {
+                val wasActive = metadataState != MetadataState.IDLE
+                metadataState = MetadataState.IDLE
+                metadataSocket.reset()
+                if (wasActive && metadataPort != null) {
+                    metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
+                    out.event(DmsdpEvent.MetadataSocketNote("元数据 Socket 未连上或已断开，3 秒后重试端口 ${metadataPort}"))
+                }
+            }
         }
         return out.list
     }
@@ -215,6 +233,12 @@ class DmsdpSession(
         lastNowMillis = nowMillis
         val out = Outputs()
         files?.tick(nowMillis, out)
+        val retryAt = metadataRetryAt
+        if (metadataState == MetadataState.IDLE && retryAt != null && nowMillis >= retryAt) {
+            val port = metadataPort
+            if (port != null) startMetadataConnect(port, out)
+            else metadataRetryAt = null
+        }
         if (controlState != ControlState.ENCRYPTED) return out.list
         tcpKeepAlive?.let { keepAlive ->
             when (keepAlive.tick(nowMillis)) {
@@ -335,6 +359,12 @@ class DmsdpSession(
         closed = true
         tcpKeepAlive = null
         udpKeepAlive = null
+        metadataRetryAt = null
+        if (metadataState != MetadataState.IDLE) {
+            metadataState = MetadataState.IDLE
+            metadataSocket.reset()
+            out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
+        }
         return out.list
     }
 
@@ -571,23 +601,30 @@ class DmsdpSession(
                 audioQuietly(out) { speaker.onPhoneState(record.module, record.type, record.data, out) }
             speaker != null && record.module == PhoneAudioFocus.MODULE_AUDIO ->
                 audioQuietly(out) { speaker.onFocusRecord(record.type, record.data, nowMillis, out) }
-            record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT && files != null -> {
-                val handled = files.onManagement(
-                    record.data,
-                    sendManagement = { sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, it, out) },
-                    out = out,
-                )
-                if (!handled) out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
-            }
-            // 未开启文件分享时，type 17 的 cmdId 1/2 硬件与网络查询按官方 HardwareManagerImpl 回包（每会话各回一次）。
-            record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT && files == null -> {
-                val outcome = hardwareReply.handle(record.data)
-                val reply = outcome.reply
-                if (reply != null) {
-                    sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, reply.second, out)
-                    out.event(DmsdpEvent.HardwareManagementReplied(reply.first))
-                } else if (!outcome.recognized) {
-                    out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+            record.module == MODULE_MANAGEMENT && record.type == TYPE_MANAGEMENT -> {
+                val metaPort = MetadataSocketChannel.parsePort(record.data)
+                when {
+                    // 元数据独立通道端口通告（cmdId=5）：车机去连手机监听的端口。
+                    metaPort != null -> onMetadataPortAnnounced(metaPort, out)
+                    files != null -> {
+                        val handled = files.onManagement(
+                            record.data,
+                            sendManagement = { sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, it, out) },
+                            out = out,
+                        )
+                        if (!handled) out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+                    }
+                    // 未开启文件分享时，type 17 的 cmdId 1/2 硬件与网络查询按官方 HardwareManagerImpl 回包（每会话各回一次）。
+                    else -> {
+                        val outcome = hardwareReply.handle(record.data)
+                        val reply = outcome.reply
+                        if (reply != null) {
+                            sendRecord(MODULE_MANAGEMENT, TYPE_MANAGEMENT, reply.second, out)
+                            out.event(DmsdpEvent.HardwareManagementReplied(reply.first))
+                        } else if (!outcome.recognized) {
+                            out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
+                        }
+                    }
                 }
             }
             else -> out.event(DmsdpEvent.UnhandledDeviceData(record.module, record.type, record.data))
@@ -629,6 +666,58 @@ class DmsdpSession(
     private fun sendRecord(module: Long, type: Int, data: ByteArray, out: Outputs) {
         val record = DeviceRecords.encode(module, type, data)
         out.send(DmsdpChannel.CONTROL, ControlFrames.encode(ControlFrames.FLAG_ENCRYPTED, cipher.seal(random, record)))
+    }
+
+    // ---------------- 元数据独立 TCP 通道（SocketDataChannel） ----------------
+
+    private fun onMetadataPortAnnounced(port: Int, out: Outputs) {
+        if (metadataState != MetadataState.IDLE) {
+            if (metadataPort == port) return // 同一端口的重复通告忽略，不重复建连。
+            out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
+            metadataState = MetadataState.IDLE
+            metadataSocket.reset()
+        }
+        metadataRetryAt = null
+        metadataPort = port
+        startMetadataConnect(port, out)
+    }
+
+    private fun startMetadataConnect(port: Int, out: Outputs) {
+        metadataState = MetadataState.CONNECTING
+        metadataRetryAt = null
+        metadataSocket.reset()
+        out.add(DmsdpAction.Connect(DmsdpChannel.METADATA, port))
+        out.event(DmsdpEvent.MetadataSocketNote("手机通告元数据端口 $port，车机发起 TCP 连接"))
+    }
+
+    /** 元数据 socket 的数据出错只关闭重连这条 socket，绝不影响 DMSDP 控制连接和投屏。 */
+    private fun feedMetadata(data: ByteArray, offset: Int, length: Int, nowMillis: Long, out: Outputs) {
+        if (metadataState != MetadataState.OPEN) return
+        val frames = try {
+            metadataSocket.feed(data, offset, length)
+        } catch (e: MetadataSocketChannel.DecodeException) {
+            out.event(DmsdpEvent.MetadataSocketNote("元数据帧解析失败（${e.message}），关闭并在 3 秒后重连"))
+            metadataState = MetadataState.IDLE
+            metadataSocket.reset()
+            out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
+            metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
+            return
+        }
+        for (frame in frames) {
+            when (frame.type) {
+                TYPE_AA_MEDIA_METADATA -> {
+                    out.send(DmsdpChannel.METADATA, metadataSocket.encode(frame.type, MEDIA_METADATA_ACK))
+                    out.event(DmsdpEvent.MediaMetadata(MODULE_MANAGEMENT, frame.body))
+                }
+                TYPE_AA_NAVIGATION_METADATA -> {
+                    out.send(DmsdpChannel.METADATA, metadataSocket.encode(frame.type, NAVIGATION_METADATA_ACK))
+                    out.event(DmsdpEvent.NavigationMetadata(MODULE_MANAGEMENT, frame.body))
+                }
+                TYPE_AA_METADATA_ABILITY -> out.event(DmsdpEvent.MetadataCapability(MODULE_MANAGEMENT, frame.body))
+                TYPE_AA_MESSAGE_METADATA -> out.event(DmsdpEvent.MessageMetadata(MODULE_MANAGEMENT, frame.body))
+                else -> out.event(DmsdpEvent.UnhandledDeviceData(MODULE_MANAGEMENT, frame.type, frame.body))
+            }
+        }
     }
 
     // ---------------- 工具 ----------------
@@ -708,6 +797,7 @@ class DmsdpSession(
         /** 文件分享等管理消息：设备记录 module 1 / type 17。 */
         const val MODULE_MANAGEMENT = 1L
         const val TYPE_MANAGEMENT = 17
+        const val METADATA_RETRY_DELAY_MS = 3_000L
 
         /** 华为 HiCar 应用元数据：514 查询能力、515 手机推送曲目信息/进度、517 导航元数据（车机必须逐条回确认）。 */
         const val TYPE_AA_METADATA_ABILITY = 514
