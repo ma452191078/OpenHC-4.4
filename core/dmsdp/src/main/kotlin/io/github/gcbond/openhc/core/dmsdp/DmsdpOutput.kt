@@ -273,6 +273,13 @@ sealed class DmsdpEvent : DmsdpOutput {
         override fun toString() = "NavigationMetadata(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
     }
 
+    /** 手机发来的消息元数据弹窗（type 531，如通话/导航隐私授权）：需要车机画弹框后回 `MessageDataResp`。 */
+    class MessageMetadata(val module: Long, data: ByteArray) : DmsdpEvent() {
+        val data: ByteArray = data.copyOf()
+
+        override fun toString() = "MessageMetadata(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
+    }
+
     // ---------- 音频数据会话（详情经 [io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamListener] 交出）----------
 
     /** 手机对音频 SETUP 回了 200：数据会话已建立，手机随后应当连车机的数据端口。 */

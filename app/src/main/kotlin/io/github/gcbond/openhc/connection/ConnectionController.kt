@@ -698,6 +698,9 @@ class ConnectionController(context: Context) {
             }
             is SessionEvent.MediaMetadata -> (app as? OpenHcApp)?.hicarMedia?.onMetadata(event.json)
             is SessionEvent.NavigationMetadata -> (app as? OpenHcApp)?.hicarMedia?.onNavigation(event.json)
+            is SessionEvent.MessageMetadata -> (app as? OpenHcApp)?.hicarMetadataPrompt?.onMessage(event.json) { bytes ->
+                current.post { current.session.sendDeviceData(event.module, HICAR_TYPE_MESSAGE_METADATA, bytes) }
+            }
             else -> Unit
         }
     }
@@ -1088,9 +1091,12 @@ class ConnectionController(context: Context) {
         /** 514 查询的重试节奏（毫秒）：连上后立即发一次，手机没接就隔 2s、5s 再补。 */
         private val HICAR_METADATA_DELAYS_MS = longArrayOf(0L, 2_000L, 5_000L)
 
-        /** 514 请求正文：按文档带上 RequestCaller（当前车型 modelId），手机按车型记录授权。 */
+        /** 消息元数据（隐私授权弹窗）的 dataType，车机回 MessageDataResp 时用同一个类型与 module。 */
+        private const val HICAR_TYPE_MESSAGE_METADATA = 531
+
+        /** 514 请求正文：RequestCaller 为 8 位车型编号；isRequestAllAudio=true 请求播控中心全部音频元数据（HarmonyOS 5.0+）。 */
         internal fun hicarMetadataRequest(modelId: String): ByteArray =
-            """{"RequestAAData":7,"RequestCaller":"$modelId"}""".toByteArray(Charsets.UTF_8)
+            """{"RequestAAData":7,"RequestCaller":"$modelId","isRequestAllAudio":true}""".toByteArray(Charsets.UTF_8)
 
         /** 临时排查开关：把会话诊断事件也写成 Info 日志（这台 Flyme 关了 D 级日志）。查完改回 false。 */
         private const val LOG_SESSION_DIAGNOSTICS = false

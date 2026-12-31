@@ -552,6 +552,9 @@ class DmsdpSession(
                 sendRecord(record.module, TYPE_AA_NAVIGATION_METADATA, NAVIGATION_METADATA_ACK, out)
                 out.event(DmsdpEvent.NavigationMetadata(record.module, record.data))
             }
+            record.type == TYPE_AA_MESSAGE_METADATA ->
+                // 531 是车机要画给用户看的授权弹框：按钮选择结果决定 MessageDataResp 里的布尔位，交给上层处理。
+                out.event(DmsdpEvent.MessageMetadata(record.module, record.data))
             // 品牌图标：手机发 {"brandIconData":"PNG"} 来要图标，车机把 PNG 二进制原样回过去（不是 JSON）。
             record.type == TYPE_AA_BRAND_ICON -> {
                 val icon = config.brandIcon
@@ -698,6 +701,9 @@ class DmsdpSession(
         const val TYPE_AA_METADATA_ABILITY = 514
         const val TYPE_AA_MEDIA_METADATA = 515
         const val TYPE_AA_NAVIGATION_METADATA = 517
+
+        /** 消息元数据（隐私授权弹框等）：融合桌面下手机把车机要弹的框发过来，车机回 MessageDataResp。 */
+        const val TYPE_AA_MESSAGE_METADATA = 531
 
         /** 品牌图标（502）：手机来要图标，车机回原始 PNG 二进制。 */
         const val TYPE_AA_BRAND_ICON = 502

@@ -325,6 +325,20 @@ class ControlSessionTest {
     }
 
     @Test
+    fun messageMetadata531IsEmittedWithoutAutoReply() {
+        val (session, _) = encryptedSession()
+        val json = "{\"MessageData\":{\"Id\":1020,\"Type\":2,\"MainText\":\"是否允许访问通话数据？\"}}"
+        val out = session.feed(
+            DmsdpChannel.CONTROL,
+            phone.encryptedRecord(1, 531, json.toByteArray(Charsets.UTF_8)),
+        )
+        val event = assertIs<DmsdpEvent.MessageMetadata>(out.events().single())
+        assertEquals(1L, event.module)
+        assertEquals(json, String(event.data, Charsets.UTF_8))
+        assertTrue(out.sends(DmsdpChannel.CONTROL).isEmpty(), "弹窗类 531 由上层选定按钮后再回 MessageDataResp")
+    }
+
+    @Test
     fun brandIconReplyIsRawPng() {
         val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02)
         val config = DmsdpConfig(

@@ -226,6 +226,11 @@ sealed class SessionEvent : SessionOutput {
         override fun toString() = "NavigationMetadata(module=$module, ${json.take(160)})"
     }
 
+    /** 手机发来的消息元数据弹窗（HiCar dataType 531），需要车机弹窗后回 `MessageDataResp`。 */
+    class MessageMetadata(val module: Long, val json: String) : SessionEvent() {
+        override fun toString() = "MessageMetadata(module=$module, ${json.take(160)})"
+    }
+
     /** 不影响会话继续的信息：各层没处理的消息、被丢弃的数据、被忽略的请求等。[message] 可以直接写日志。 */
     class Diagnostic(val layer: SessionLayer, val message: String) : SessionEvent() {
         override fun toString() = "Diagnostic($layer: $message)"

@@ -626,6 +626,8 @@ class ReceiverSession internal constructor(
                     out.add(SessionEvent.MediaMetadata(o.module, String(o.data, Charsets.UTF_8)))
                 is DmsdpEvent.NavigationMetadata ->
                     out.add(SessionEvent.NavigationMetadata(o.module, String(o.data, Charsets.UTF_8)))
+                is DmsdpEvent.MessageMetadata ->
+                    out.add(SessionEvent.MessageMetadata(o.module, String(o.data, Charsets.UTF_8)))
                 // 投屏服务的前后台切换：202 暂停（用户点了车辆品牌图标等，要回车机界面），203 恢复。
                 is DmsdpEvent.ServiceStatusChanged -> when {
                     o.serviceType == SERVICE_TYPE_DISPLAY && o.action == SERVICE_ACTION_PAUSE ->

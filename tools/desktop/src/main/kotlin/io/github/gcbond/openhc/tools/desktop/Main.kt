@@ -209,6 +209,7 @@ internal class DesktopApp(private val options: DesktopOptions, private val out: 
             is SessionEvent.MetadataCapability -> log("HiCar 元数据能力：${event.json}")
             is SessionEvent.MediaMetadata -> log("HiCar 音频元数据：${event.json}")
             is SessionEvent.NavigationMetadata -> log("HiCar 导航元数据：${event.json}")
+            is SessionEvent.MessageMetadata -> log("HiCar 消息元数据：${event.json}")
             is SessionEvent.Diagnostic -> log("诊断（${event.layer}）：${event.message}")
             is SessionEvent.Ended -> {
                 endReason = event.reason

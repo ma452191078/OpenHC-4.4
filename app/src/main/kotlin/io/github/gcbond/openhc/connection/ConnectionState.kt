@@ -306,7 +306,8 @@ object ConnectionReducer {
             // 手机切走 / 切回 HiCar 投屏：只改界面要不要显示投屏，连接和阶段不动。
             SessionEvent.DisplayPaused -> state.copy(displayPaused = true)
             SessionEvent.DisplayResumed -> state.copy(displayPaused = false)
-            is SessionEvent.MetadataCapability, is SessionEvent.MediaMetadata, is SessionEvent.NavigationMetadata -> state
+            is SessionEvent.MetadataCapability, is SessionEvent.MediaMetadata, is SessionEvent.NavigationMetadata,
+            is SessionEvent.MessageMetadata -> state
             is SessionEvent.Diagnostic -> state
             is SessionEvent.Ended -> stopping(state)
         }

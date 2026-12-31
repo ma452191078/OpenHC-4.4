@@ -12,6 +12,7 @@ import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.diagnostics.LogRecorder
 import io.github.gcbond.openhc.dim.DimMediaClient
 import io.github.gcbond.openhc.dim.HiCarMediaWatcher
+import io.github.gcbond.openhc.hicar.HiCarMetadataPrompt
 import io.github.gcbond.openhc.startup.BootStart
 import io.github.gcbond.openhc.startup.ProjectionSurfacer
 import io.github.gcbond.openhc.update.UpdateManager
@@ -28,6 +29,9 @@ class OpenHcApp : MultiDexApplication() {
 
     /** HiCar 手机推送的音频元数据，转到 [dimMedia] 显示到仪表盘。 */
     val hicarMedia by lazy { HiCarMediaWatcher(dimMedia) }
+
+    /** HiCar 消息元数据（type 531）隐私授权弹窗：车机弹给用户后回 MessageDataResp。 */
+    val hicarMetadataPrompt by lazy { HiCarMetadataPrompt() }
 
     /** 版本更新：启动时检查一次 GitHub Releases，设置里也能手动检查。 */
     val updater by lazy { UpdateManager(this) }
@@ -70,6 +74,7 @@ class OpenHcApp : MultiDexApplication() {
         // 调试探针（仅 debug 包）：adb 广播触发 HiCar 元数据请求，用来确认 514/515 走哪个 module/type。
         if (BuildConfig.DEBUG) startAaProbe()
         registerActivityLifecycleCallbacks(uiVisibility)
+        registerActivityLifecycleCallbacks(hicarMetadataPrompt)
         // 5.0 无线恢复：有线启动时让无线退出扫码等待（有无线在等手机时才有效），有线结束后接着拨等着的手机。
         // 用 wirelessIfCreated 而不是 wireless：4.4 上无线从未创建（恒 null 空转），也不因有线事件强行拉起无线。
         connection.addHostListener {
