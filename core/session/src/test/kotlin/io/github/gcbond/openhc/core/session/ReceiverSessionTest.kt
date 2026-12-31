@@ -652,4 +652,64 @@ class ReceiverSessionTest {
         d.data(SessionChannel.HISIGHT_CONTROL, "x")
         assertTrue("hisight.shutdown" !in d.layers.calls)
     }
+
+    @Test
+    fun touchUsesDmsdpInjectionWhenControlEncrypted() {
+        val d = Driver()
+        d.toPlaying()
+        d.layers.dmsdp.controlEncrypted = true
+        val sent = ArrayList<Triple<Long, Int, ByteArray>>()
+        d.layers.dmsdp.onSendDeviceData = { m, t, b ->
+            sent += Triple(m, t, b)
+            listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, b))
+        }
+
+        val down = d.session.sendInput(
+            HiSightInput.Touch(HiSightInput.Touch.Action.DOWN, listOf(HiSightInput.Point(0, 120, 340)), 1280, 720),
+        )
+        val downWrites = down.filterIsInstance<SessionAction.Write>()
+        assertEquals(1, downWrites.size)
+        assertEquals(d.idOf(SessionChannel.DMSDP_CONTROL), downWrites.single().id)
+        assertEquals(104, downWrites.single().bytes.size)
+        assertEquals(1L, sent.single().first)
+        assertEquals(4, sent.single().second)
+
+        val up = d.session.sendInput(
+            HiSightInput.Touch(HiSightInput.Touch.Action.UP, listOf(HiSightInput.Point(0, 121, 340)), 1280, 720),
+        )
+        assertEquals(1, up.filterIsInstance<SessionAction.Write>().size)
+        assertEquals(2, sent.size)
+        assertEquals(1, java.nio.ByteBuffer.wrap(sent[1].third).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt(20))
+    }
+
+    @Test
+    fun touchFallsBackToUibcBeforeEncryptionAndDoesNotSwitchChannelMidGesture() {
+        val d = Driver()
+        d.toPlaying()
+        d.layers.dmsdp.controlEncrypted = false
+        var dmsdpSends = 0
+        d.layers.dmsdp.onSendDeviceData = { _, _, bytes ->
+            dmsdpSends++
+            listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, bytes))
+        }
+
+        val down = d.session.sendInput(
+            HiSightInput.Touch(HiSightInput.Touch.Action.DOWN, listOf(HiSightInput.Point(0, 10, 20)), 1280, 720),
+        )
+        assertEquals("input".bytes().toList(), down.filterIsInstance<SessionAction.Write>().single().bytes.toList())
+        assertEquals(0, dmsdpSends)
+
+        d.layers.dmsdp.controlEncrypted = true
+        val up = d.session.sendInput(
+            HiSightInput.Touch(HiSightInput.Touch.Action.UP, listOf(HiSightInput.Point(0, 10, 20)), 1280, 720),
+        )
+        assertEquals("input".bytes().toList(), up.filterIsInstance<SessionAction.Write>().single().bytes.toList())
+        assertEquals(0, dmsdpSends)
+
+        val nextDown = d.session.sendInput(
+            HiSightInput.Touch(HiSightInput.Touch.Action.DOWN, listOf(HiSightInput.Point(0, 30, 40)), 1280, 720),
+        )
+        assertEquals(1, nextDown.filterIsInstance<SessionAction.Write>().count { it.bytes.size == 104 })
+        assertEquals(1, dmsdpSends)
+    }
 }

@@ -8,14 +8,12 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
-import android.provider.Settings
 import java.lang.reflect.InvocationTargetException
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.SocketException
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.random.Random
 
 /** 本地热点开好以后交出的实际信息，原样写进给手机的连接串。toString 不含网络名和密码。 */
 class LocalHotspot(
@@ -62,7 +60,7 @@ interface LocalHotspotHandle {
  * 开好后读回来，手机按普通 WiFi 加入。进程里只有一个（[get]），每次连接用 [create] 要一次，用完 [LocalHotspotHandle.stop]。
  *
  * 安卓 5.0～7.x 没有官方接口（startLocalOnlyHotspot 是安卓 8.0 才公开的）：走 WifiManager 的隐藏接口开热点——
- * 应用自己预设网络名（OpenHC-XXXX）和 WPA2 口令，开了以后读回系统里真实生效的配置，后面的流程和官方腿一样；
+ * 不改系统的热点配置，直接读回并复用系统当前的热点名称和口令来开，后面的流程和官方腿一样；
  * 安卓 9.0 起系统封锁隐藏接口，这条反射腿只服务 8.0 以下。
  *
  * - 申请的先后、间隔、主人中途走了怎么办，都由 [HotspotRequestMachine] 决定（规则见它的说明）：两次申请之间至少隔 3.5 秒，
@@ -90,18 +88,6 @@ class LocalHotspotOwner private constructor(context: Context) {
     /** 安卓 7.0 以前用界面 Context 取 WifiManager 会泄漏，统一从应用 Context 取；本对象不另外持有 Context。 */
     private val wifi: WifiManager? = (context.applicationContext ?: context).getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
-    /**
-     * 设备号（ANDROID_ID）末四位十六进制，反射腿的热点名后缀用：设备不变名字就不变，手机记过一次网络就行。
-     * 构造时取一次，本对象照旧不持有 Context；个别 ROM 读不到时为 null，那时退到本进程随机生成的后缀（见 [freshTag]）。
-     */
-    private val deviceTag: String? = try {
-        Settings.Secure.getString((context.applicationContext ?: context).contentResolver, Settings.Secure.ANDROID_ID)
-            ?.let { if (it.length > 4) it.takeLast(4) else it }
-            ?.takeIf { it.isNotEmpty() }
-            ?.uppercase()
-    } catch (e: RuntimeException) {
-        null
-    }
     private val thread = HandlerThread("OpenHC-Hotspot").also { it.start() }
     private val handler = Handler(thread.looper)
 
@@ -126,15 +112,8 @@ class LocalHotspotOwner private constructor(context: Context) {
     private var reservation: Any? = null
 
     /**
-     * 反射腿（安卓 5.0～7.x）的热点名后缀和 WPA2 口令，本进程里不变（名字稳定可读：手机记过一次网络就行）；
-     * 跨进程重启重新生成也不碍事——开了热点后读回的都是系统里真实生效的配置（见 [requestLegacyHotspot]）。
-     */
-    private var legacySuffix: String? = null
-    private var legacyPassphrase: String? = null
-
-    /**
      * 现在手里的热点是车主自己在系统里开着的（反射腿复用，见 [requestLegacyHotspot]）：只借不关。
-     * 复用时不预设网络名和口令，结束时 [closeQuietly] 也不调 setWifiApEnabled(false)。只在工作线程上访问。
+     * 结束时 [closeQuietly] 也不调 setWifiApEnabled(false)。只在工作线程上访问。
      */
     private var borrowedHotspot = false
 
@@ -418,10 +397,9 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     /**
      * 安卓 5.0～7.x 的申请腿：5.0 没有官方开本地热点的接口（startLocalOnlyHotspot 是安卓 8.0 才公开的），只能反射
-     * WifiManager 的隐藏接口；9.0 起系统封锁隐藏接口，这条腿只服务 8.0 以下。流程：预设配置（部分 ROM 不让应用预设，
-     * 失败不致命，接着用系统当前的热点配置开）→ setWifiApEnabled(true) 开热点 → getWifiApConfiguration() 读回真实
-     * 生效的配置（部分 ROM 会改应用预设的网络名和口令，必读回），当回话交给 [onSystemStarted]；之后读配置、等网卡
-     * 地址的流程和官方腿完全一样。只在工作线程上调用。
+     * WifiManager 的隐藏接口；9.0 起系统封锁隐藏接口，这条腿只服务 8.0 以下。流程：用 getWifiApConfiguration()
+     * 读回系统当前的热点配置（不改写，直接复用它的网络名和口令）→ setWifiApEnabled(true) 开热点 → 再读回真实生效的
+     * 配置，当回话交给 [onSystemStarted]；之后读配置、等网卡地址的流程和官方腿完全一样。只在工作线程上调用。
      */
     @Suppress("DEPRECATION")
     private fun requestLegacyHotspot(manager: WifiManager) {
@@ -471,16 +449,29 @@ class LocalHotspotOwner private constructor(context: Context) {
                 "${if (stationOn) "开着，当前连接 ${stationFrequency()} MHz" else "关着"}）",
         )
         val calledAt = now()
-        // 先预设网络名（OpenHC-XXXX）和 WPA2 口令。失败不致命：部分 ROM 不让应用预设，接着用系统当前的热点配置开。
-        val wanted = makeLegacyConfig()
-        if (callHidden(manager, "setWifiApConfiguration", arrayOf(WifiConfiguration::class.java), wanted) != true) {
-            note("预设热点配置没成（这台机器的系统不让应用改热点配置），用系统当前的热点配置开")
+        // 直接复用系统当前的热点配置（网络名和口令）：绝不调 setWifiApConfiguration 改写车机自己的热点信息。
+        val existing = callHidden(manager, "getWifiApConfiguration", arrayOf()) as? WifiConfiguration
+        if (existing != null) {
+            val name = LocalHotspotRules.networkName(existing.SSID)
+                ?: return rejected("读不回车机热点配置里的网络名，没法复用；请先在系统设置里设好热点名称和 WPA2 密码")
+            val passphrase = unquoted(existing.preSharedKey)
+            if (passphrase.isNullOrEmpty()) {
+                return rejected(
+                    "车机热点没有密码（开放热点），手机按这套连接方式进不了网；给热点设一个 WPA2 密码后再试",
+                )
+            }
+            // 去掉配置里可能带的引号，免得系统再存一次时把引号也存进去（热点名会连引号一起广播）。
+            existing.SSID = name
+            existing.preSharedKey = passphrase
+            note("直接复用系统当前的热点配置开热点（不改网络名和密码）")
+        } else {
+            note("读不到系统当前的热点配置，直接让系统按它自己的配置开热点（不改配置）")
         }
         // 开热点。部分 ROM 会拦（SecurityException）或删接口（NoSuchMethod），都按申请被拒报。
         val enabled = watchingCall("开热点的隐藏调用") {
             callHidden(
                 manager, "setWifiApEnabled",
-                arrayOf(WifiConfiguration::class.java, Boolean::class.javaPrimitiveType!!), wanted, true,
+                arrayOf(WifiConfiguration::class.java, Boolean::class.javaPrimitiveType!!), existing, true,
             )
         }
         if (enabled != true) return rejected("这台机器的系统不让应用开热点（安卓 8.0 以下靠系统的隐藏接口，它被拦或没有）")
@@ -509,7 +500,7 @@ class LocalHotspotOwner private constructor(context: Context) {
             "开热点状态确认：${if (confirmed) "已起来" else "没读到明确成功，按原流程继续等网卡地址"}；" +
                 "getWifiApState=${apState(manager) ?: "读不到"}，网卡=${snapshot().keys.sorted()}",
         )
-        // 开好了：读回真实生效的配置——部分 ROM 会改应用预设的网络名和口令，必读回；后面交给和官方腿一样的流程。
+        // 开好了：读回真实生效的配置，后面交给和官方腿一样的流程。
         val effective = callHidden(manager, "getWifiApConfiguration", arrayOf()) as? WifiConfiguration
             ?: return rejected("热点开了，但读不回系统的热点配置（网络名和口令给不出）")
         note("隐藏接口开好了热点（用时 ${now() - calledAt} 毫秒），读回生效配置")
@@ -596,36 +587,6 @@ class LocalHotspotOwner private constructor(context: Context) {
             if (addresses.any { it != station }) return true
         }
         return false
-    }
-
-    /**
-     * 反射腿的热点配置：网络名 OpenHC-XXXX、WPA2 口令。
-     * 热点配置（setWifiApConfiguration）存的是原始字符串，不带引号；带引号是 wpa_supplicant 客户端配置的写法。
-     * 之前误按后者加了引号，车机真的广播出 "OpenHC-B54E"（连引号一起），手机按连接串里去引号的名字找网，找不到。
-     */
-    @Suppress("DEPRECATION")
-    private fun makeLegacyConfig(): WifiConfiguration {
-        // 名字要稳定可读：后缀优先设备号（设备不变名字就不变，手机记过一次网络就行），读不到时用本进程随机生成的四位。
-        val suffix = legacySuffix ?: deviceTag ?: freshTag().also { legacySuffix = it }
-        // 口令不从设备号推——名字后缀已经露了设备号，口令别跟着可猜；本进程里生成一次不再变。
-        val passphrase = legacyPassphrase ?: freshLegacyPassphrase().also { legacyPassphrase = it }
-        val config = WifiConfiguration()
-        config.SSID = "OpenHC-$suffix"
-        config.preSharedKey = passphrase
-        config.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA2_PSK)
-        return config
-    }
-
-    /** 随机四位的热点名后缀（读不到设备号时用），去掉了容易看错的 0、1、O、I；本进程里不再变。 */
-    private fun freshTag(): String {
-        val alphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
-        return buildString { repeat(LEGACY_TAG_CHARS) { append(alphabet[Random.nextInt(alphabet.length)]) } }
-    }
-
-    /** 反射腿给热点的 WPA2 口令：12 位可读 ASCII（小写字母加数字，去掉了容易看错的字符），在 8～63 位的限制内。 */
-    private fun freshLegacyPassphrase(): String {
-        val alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
-        return buildString { repeat(LEGACY_PASSPHRASE_CHARS) { append(alphabet[Random.nextInt(alphabet.length)]) } }
     }
 
     /**
@@ -944,10 +905,6 @@ class LocalHotspotOwner private constructor(context: Context) {
         private const val CALL_WATCH_FIRST_MS = 3_000L
         private const val CALL_WATCH_REPEAT_MS = 5_000L
         private const val STACK_FRAMES = 12
-
-        /** 反射腿（安卓 5.0～7.x）随机热点名后缀的位数、WPA2 口令的位数（WPA2 口令要求 8～63 位）。 */
-        private const val LEGACY_TAG_CHARS = 4
-        private const val LEGACY_PASSPHRASE_CHARS = 12
 
         /**
          * getWifiApState 的取值。AOSP 与部分 ROM 编号不同，两套都认：

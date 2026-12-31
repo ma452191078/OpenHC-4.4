@@ -1,6 +1,8 @@
 package io.github.gcbond.openhc.audio
 
 import android.content.Context
+import android.media.AudioManager
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioBus
@@ -18,8 +20,10 @@ import io.github.gcbond.openhc.core.dmsdp.audio.PhoneCallPhase
 import io.github.gcbond.openhc.platform.media.AudioFocusController
 import io.github.gcbond.openhc.platform.media.AudioFocusPolicy
 import io.github.gcbond.openhc.platform.media.AudioPlayer
+import io.github.gcbond.openhc.platform.media.AudioStreamChoice
 import io.github.gcbond.openhc.platform.media.AudioTuning
 import io.github.gcbond.openhc.platform.media.AudioUsage
+import io.github.gcbond.openhc.platform.media.legacyStreamType
 import io.github.gcbond.openhc.settings.AudioPreferences
 import java.io.Closeable
 import java.util.EnumMap
@@ -97,13 +101,13 @@ internal class AudioOutput(
     private var closed = false
     private var muted = 0L
 
-    // ---------------- 共存模式的媒体补偿 ----------------
+    // ---------------- 导航播报时的媒体增益补偿（开关开启时） ----------------
     // 手机播报导航时，手机系统自己会把音乐 App 压低（标准焦点做法），HiCar 抓走发来的音乐数据已经是压低后的
-    // （实测鸿蒙压到 20%）。共存模式下我们不申请导航焦点，车机系统不压音轨，但数据里的压低补不回来——
-    // 在手机要导航焦点的窗口内按实测幅度比值把媒体数据增益回去（[AudioPlayer.setCompensation]，带限幅）。
+    // （实测鸿蒙压到 20%）。开关开启时我们不申请导航焦点，车机系统不压音轨，并在手机要导航焦点的窗口内
+    // 按实测幅度比值把媒体数据增益回去（[AudioPlayer.setCompensation]，带限幅）。开关关闭时不添加增益。
     // 只在 [lock] 里读写。
 
-    /** 手机在要导航焦点（共存模式开）：这期间手机的媒体数据是被压低的。 */
+    /** 手机在要导航焦点（增益补偿开关开）：这期间手机的媒体数据是被压低的。 */
     private var navWindowOpen = false
     private var navWindowAt = 0L
 
@@ -119,6 +123,14 @@ internal class AudioOutput(
 
     /** 当前补偿增益（1 = 不补）。 */
     private var mediaCompensation = 1f
+
+    // ---------------- 分通道音量与压低来源监控（只在 [lock] 里读写） ----------------
+    private val audioManager = app.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val duckMonitor = AudioDuckMonitor()
+    private var sessionMultiBus: Boolean? = null
+    private var sessionSawNavigationStream = false
+    private var lastChannelMonitorAt = 0L
+    private val lastSystemStreamVolumes = HashMap<Int, Int>()
 
     /** 最近一次收到控制连接上的声音（[AudioStreamInfo.CONTROL_SESSION_ID] 开头的会话）的时刻。 */
     private var lastControlAudioAt = 0L
@@ -138,12 +150,15 @@ internal class AudioOutput(
         private var finished = false
 
         override fun onAudioPlayerEvent(event: AudioPlayer.Event) {
-            // 幅度统计每 250ms 一条，只交给补偿逻辑用，不走通用日志。
+            // 幅度统计约每 100ms 一条，交给补偿和压低来源监控，不走通用日志防刷屏。
             if (event is AudioPlayer.Event.Rms) {
-                onMediaRms(this, event)
+                onAudioRms(this, event)
                 return
             }
             Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
+            if (event is AudioPlayer.Event.TrackReady) {
+                synchronized(lock) { logChannelMonitorLocked("音轨就绪（${label()}）", force = true) }
+            }
             when (event) {
                 is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> sound(true)
                 is AudioPlayer.Event.Starved -> sound(false)
@@ -160,9 +175,16 @@ internal class AudioOutput(
         fun sound(on: Boolean) {
             if (on == sounding || (on && finished)) return
             sounding = on
+            synchronized(lock) {
+                val now = SystemClock.elapsedRealtime()
+                if (usage == AudioUsage.NAVIGATION) {
+                    logDuckEventsLocked(duckMonitor.onNavSounding(on, now))
+                }
+                logChannelMonitorLocked("播放器出声状态：${label()} ${if (on) "开始" else "停止"}", force = usage == AudioUsage.NAVIGATION)
+            }
             val controller = focusController() ?: return
-            // 共存模式（不压低音乐）：导航一路不申请焦点，播报与音乐线性混合、音量一致。
-            if (on && usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) return
+            // 增益补偿模式：导航一路不申请焦点，避免车机重复压低音乐，由数据增益补偿。
+            if (on && usage == AudioUsage.NAVIGATION && prefs.navDuckMedia) return
             if (on) controller.soundStarted(usage) else controller.soundStopped(usage)
         }
 
@@ -191,8 +213,17 @@ internal class AudioOutput(
                 if (phase != null) focusController()?.callStateChanged(phase)
             }
             is AudioEvent.PhoneVoiceState -> focusController()?.assistantStateChanged(event.active, voiceIsSeparate())
-            is AudioEvent.StreamRouted ->
+            is AudioEvent.SpeakerDeclared -> synchronized(lock) {
+                sessionMultiBus = event.plan.multiBus
+                logChannelMonitorLocked("扬声器能力声明（多总线分流 ${if (event.plan.multiBus) "开" else "关"}）", force = true)
+            }
+            is AudioEvent.StreamRouted -> {
                 if (event.unknownUsage) Log.w(TAG, "[$attemptId] SSRC ${event.ssrc} 带的用途 ${event.usage} 不认识，按媒体放")
+                synchronized(lock) {
+                    if (event.route == AudioRoute.NAVIGATION) sessionSawNavigationStream = true
+                    logChannelMonitorLocked("手机分路结果：$event", force = event.route == AudioRoute.NAVIGATION)
+                }
+            }
             is AudioEvent.CodecVerdict -> onVerdict(event)
             is AudioEvent.SetupUnanswered -> onChannelSuspect(event.consecutive)
             is AudioEvent.TransportFallback -> onTransportFallback(event)
@@ -274,6 +305,7 @@ internal class AudioOutput(
         val all = synchronized(lock) {
             if (closed) return
             closed = true
+            logDuckEventsLocked(duckMonitor.close(SystemClock.elapsedRealtime()))
             streams.values.toList().also { streams.clear() }
         }
         for (stream in all) stream.finish()
@@ -297,8 +329,13 @@ internal class AudioOutput(
     private inner class FocusListener : AudioFocusController.Listener {
         override fun onVolume(usage: AudioUsage, volume: Float) {
             synchronized(lock) {
+                val old = volumes[usage] ?: 1f
                 volumes[usage] = volume
                 for (stream in streams.values) if (stream.usage == usage) stream.player.setVolume(volume)
+                if (usage == AudioUsage.MEDIA || usage == AudioUsage.NAVIGATION) {
+                    Log.i(TAG, "[$attemptId] [音频监控] 车机本地调整${usage.label}音轨音量：%.2f → %.2f".format(old, volume))
+                    logChannelMonitorLocked("车机本地音量策略变化", force = true)
+                }
             }
         }
 
@@ -336,23 +373,32 @@ internal class AudioOutput(
     // ---------------- 共存补偿 ----------------
 
     /**
-     * 媒体一路的幅度统计（播放器线程约每 100ms 一条）：窗口外滚动更新基线；窗口内按基线 / 实测幅度算补偿增益。
-     * 三段滞回控制：
-     * - 幅度掉到基线 70% 以下（确认被压低）：增益快速升，每窗最多 +[ATTACK_STEP]，约两窗（200ms）到位；
-     * - 70%～85% 之间（手机的淡入淡出、音乐的自然波动）：线性跟随基线/幅度，输出贴住基线；
-     * - 回到 85% 以上（压低结束）：立即降回 1。
-     * 增益跟着**实际数据**走：手机恢复音乐数据晚于它的「放弃焦点」消息时（队列里还压着一段压低数据），
-     * 窗口不提前收，等幅度真恢复才收，消除播报结尾的坑。过冲由写入时的限幅兜底。
+     * 播放器幅度统计（约每 100ms 一条）：先喂给压低来源监控和分通道周期监控；媒体一路再按开关决定是否做增益补偿。
+     * 补偿用的幅度是乘增益**之前**的原始数据，因此开关开着也能判断手机有没有在数据里压低音乐。
      */
-    private fun onMediaRms(stream: Stream, event: AudioPlayer.Event.Rms) {
+    private fun onAudioRms(stream: Stream, event: AudioPlayer.Event.Rms) {
         synchronized(lock) {
-            if (closed || stream.usage != AudioUsage.MEDIA) return
+            if (closed) return
+            val now = SystemClock.elapsedRealtime()
+            logDuckEventsLocked(duckMonitor.onTick(now))
+            if (stream.usage == AudioUsage.MEDIA) {
+                logDuckEventsLocked(
+                    duckMonitor.onMediaRms(now, event.amplitude, stream.player.volume, stream.player.compensationGain),
+                )
+            }
+            logChannelMonitorLocked("周期监控", force = false)
+            if (stream.usage != AudioUsage.MEDIA) return
+            if (!prefs.navDuckMedia) {
+                if (navWindowOpen || mediaCompensation != 1f) closeNavWindowLocked()
+                val idleAmp = event.amplitude
+                mediaBaselineEma = if (mediaBaselineEma == 0f) idleAmp else mediaBaselineEma * 0.7f + idleAmp * 0.3f
+                return
+            }
             val amp = event.amplitude
             if (!navWindowOpen) {
                 mediaBaselineEma = if (mediaBaselineEma == 0f) amp else mediaBaselineEma * 0.7f + amp * 0.3f
                 return
             }
-            val now = SystemClock.elapsedRealtime()
             // 超时兜底：手机丢了「放弃焦点」消息时窗口最多再多留 [NAV_CLOSE_MILLIS]，平时最长 [NAV_WINDOW_MAX_MILLIS]。
             val deadline = if (navAbandoned) navAbandonedAt + NAV_CLOSE_MILLIS else navWindowAt + NAV_WINDOW_MAX_MILLIS
             if (now > deadline) {
@@ -415,6 +461,140 @@ internal class AudioOutput(
         }
     }
 
+    // ---------------- 诊断监控日志（标签 OpenHC-Audio，带 [音频监控] 前缀，会进导出日志） ----------------
+
+    private fun logDuckEventsLocked(events: List<AudioDuckMonitor.Event>) {
+        for (event in events) {
+            when (event) {
+                is AudioDuckMonitor.Event.Started -> Log.i(
+                    TAG,
+                    "[$attemptId] [音频监控][压低来源] 开始观察导航时段：${event.reason}；" +
+                        "播报前媒体基线 ${dbfs(event.baseline)} dBFS（同时记录手机焦点、车机音轨音量、系统流音量）",
+                )
+                is AudioDuckMonitor.Event.Observed -> {
+                    val s = event.sample
+                    val ratioText = s.ratio?.let { "（基线的 %.0f%%）".format(it * 100) } ?: ""
+                    val verdict = when (s.evidence) {
+                        AudioDuckMonitor.Evidence.PHONE_DATA_REDUCED ->
+                            "判据：原始音乐 PCM 明显变小且车机音轨音量未降 → 支持「手机端压低/调低了发来的音乐」"
+                        AudioDuckMonitor.Evidence.LOCAL_VOLUME_CHANGED ->
+                            "判据：车机本地媒体音轨音量被调低 → 存在车机侧音量压低"
+                        AudioDuckMonitor.Evidence.PHONE_DATA_NORMAL ->
+                            "观察：播报中音乐 PCM 保持在基线附近且车机音轨音量未降 → 未见手机压低音乐数据"
+                        AudioDuckMonitor.Evidence.BASELINE_UNCLEAR ->
+                            "观察：播报前媒体基线过低（音乐未播或太轻），暂不能定量判定"
+                        AudioDuckMonitor.Evidence.WARMUP -> "观察中（累计确认样本）"
+                    }
+                    Log.i(
+                        TAG,
+                        "[$attemptId] [音频监控][压低来源] 原始PCM %.1fdBFS$ratioText，车机音轨音量 %.2f，补偿增益 %.2f" +
+                            "（增益前数据），手机要焦点=${s.phoneFocusWants}，导航流在响=${s.navSounding}，$verdict".format(
+                                dbfs(s.amplitude), s.trackVolume, s.compensation,
+                            ),
+                    )
+                }
+                is AudioDuckMonitor.Event.Ended -> {
+                    val ratioText = event.minRatio?.let { "%.0f%%".format(it * 100) } ?: "未知"
+                    val conclusion = when {
+                        event.sawPhoneDataReduced && event.sawLocalVolumeChange ->
+                            "手机数据压低与车机本地音量调低都出现过"
+                        event.sawPhoneDataReduced -> "倾向手机端压低：音乐 PCM 数据本身变小"
+                        event.sawLocalVolumeChange -> "车机本地调低过媒体音轨音量"
+                        else -> "未捕获到手机压低或本地音轨音量调低；若实车听感仍变小，优先查车机系统混音/焦点层压低"
+                    }
+                    Log.i(
+                        TAG,
+                        "[$attemptId] [音频监控][压低来源] 本轮观察结束：持续 ${event.durationMillis}ms，" +
+                            "最低媒体幅度 $ratioText（${dbfs(event.minAmplitude)}dBFS），" +
+                            "车机音轨音量范围 %.2f~%.2f，结论：$conclusion".format(
+                                event.minTrackVolume, event.maxTrackVolume,
+                            ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun logChannelMonitorLocked(reason: String, force: Boolean) {
+        if (closed) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastChannelMonitorAt < CHANNEL_MONITOR_INTERVAL_MS) return
+        lastChannelMonitorAt = now
+
+        val mediaRefStream = referenceStream(AudioUsage.MEDIA)
+        val navRefStream = referenceStream(AudioUsage.NAVIGATION)
+        val streamIds = LinkedHashSet<Int>()
+        streamIds += mediaRefStream
+        streamIds += navRefStream
+        for (stream in streams.values) streamIds += effectiveStreamOf(stream)
+
+        val volumesText = StringBuilder()
+        val changes = ArrayList<String>()
+        for (s in streamIds) {
+            val volume = readSystemVolume(s)
+            val max = readSystemMaxVolume(s)
+            if (volumesText.isNotEmpty()) volumesText.append("，")
+            volumesText.append("流").append(s).append('=').append(volume ?: "?").append('/').append(max ?: "?")
+            if (volume != null) {
+                val old = lastSystemStreamVolumes[s]
+                if (old != null && old != volume) changes += "流 $s：$old → $volume"
+                lastSystemStreamVolumes[s] = volume
+            }
+        }
+        val changeText = if (changes.isEmpty()) "" else {
+            "；【注意：系统流音量发生变化（${changes.joinToString("，")}），若未按车机音量键则说明系统/焦点在调音量】"
+        }
+        val sameStream = mediaRefStream == navRefStream
+        val streamConclusion = if (sameStream) {
+            "媒体与导航参考流同为 $mediaRefStream${if (mediaRefStream == AudioManager.STREAM_MUSIC) "（STREAM_MUSIC）" else ""}，" +
+                "系统音量档不能单独只调其一；但应用内两路 AudioTrack 音量可分别设置"
+        } else {
+            "媒体参考流 $mediaRefStream、导航参考流 $navRefStream 不同，具备走不同系统音量档的条件"
+        }
+        val dataConclusion = if (sessionSawNavigationStream || streams.values.any { it.usage == AudioUsage.NAVIGATION }) {
+            "已收到独立导航音频路"
+        } else {
+            "暂未收到独立导航音频路（手机未分流时导航混在媒体 PCM 里，无法只靠车机分开调）"
+        }
+        val apiNote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) "（安卓8+按 AudioAttributes 路由，流号仅供参考）" else ""
+        Log.i(
+            TAG,
+            "[$attemptId] [音频监控][分通道] $reason：$streamConclusion；$dataConclusion；" +
+                "多总线声明=${sessionMultiBus?.toString() ?: "未收到 SpeakerDeclared"}；系统流音量$apiNote：$volumesText$changeText",
+        )
+        if (streams.isNotEmpty()) {
+            val players = streams.values.joinToString("；") { s ->
+                val trackStream = effectiveStreamOf(s)
+                "${s.label()}→${s.usage.label}，流 $trackStream，音轨音量 %.2f，补偿 %.2f，包数 ${s.packets}".format(
+                    s.player.volume, s.player.compensationGain,
+                )
+            }
+            Log.i(TAG, "[$attemptId] [音频监控][分通道] 当前音轨：$players")
+        }
+    }
+
+    private fun effectiveStreamOf(stream: Stream): Int =
+        stream.player.trackStreamType ?: referenceStream(stream.usage, stream.player.tuning)
+
+    private fun referenceStream(usage: AudioUsage, audioTuning: AudioTuning = tuning): Int {
+        val configured = audioTuning.streamFor(usage)
+        return if (configured != AudioStreamChoice.AUTO) configured else usage.legacyStreamType()
+    }
+
+    private fun readSystemVolume(stream: Int): Int? = try {
+        audioManager?.getStreamVolume(stream)
+    } catch (e: RuntimeException) {
+        null
+    }
+
+    private fun readSystemMaxVolume(stream: Int): Int? = try {
+        audioManager?.getStreamMaxVolume(stream)
+    } catch (e: RuntimeException) {
+        null
+    }
+
+    private fun dbfs(amplitude: Float): Double = 20 * kotlin.math.log10(amplitude.coerceAtLeast(1e-6f).toDouble())
+
     /**
      * 手机的焦点消息交给焦点控制，带着手机要的焦点类型（不分流的手机播报导航时要的是「短暂、压低别人」，
      * 不能因此长期拿走车机收音机的焦点）。分流消息按它的用途。老式消息（type 1～5）：通话、铃声按各自的用途
@@ -422,6 +602,26 @@ internal class AudioOutput(
      * 才放媒体焦点，免得别的用途的放弃把音乐的焦点放掉。
      */
     private fun onPhoneFocus(message: PhoneAudioFocus) {
+        val navFocusSignal = message.route == AudioRoute.NAVIGATION || message.focusType == 3
+        synchronized(lock) {
+            val now = SystemClock.elapsedRealtime()
+            val events = when (message.action) {
+                PhoneAudioFocus.Action.REQUEST -> duckMonitor.onFocusRequest(
+                    navFocusSignal,
+                    now,
+                    "手机要焦点（type ${message.type}，用途 ${message.usage}，焦点类型 ${message.focusType}，分流 ${message.split}）",
+                )
+                PhoneAudioFocus.Action.ABANDON ->
+                    duckMonitor.onFocusAbandon(navFocusSignal || !message.split, false, now)
+                PhoneAudioFocus.Action.ABANDON_ALL -> duckMonitor.onFocusAbandon(false, true, now)
+                PhoneAudioFocus.Action.POLICY, PhoneAudioFocus.Action.OTHER -> emptyList()
+            }
+            logDuckEventsLocked(events)
+            if (message.type in 11..13 || message.action == PhoneAudioFocus.Action.OTHER) {
+                Log.i(TAG, "[$attemptId] [音频监控] 手机发来音量相关或未解释的音频消息（当前代码不据此调车机音量）：$message")
+            }
+            logChannelMonitorLocked("手机音频焦点消息（${message.action.label}）", force = navFocusSignal)
+        }
         val route = message.route
         val usage = when {
             message.split -> route?.let { usageOf(it) } ?: return
@@ -431,10 +631,10 @@ internal class AudioOutput(
         val controller = focusController() ?: return
         when (message.action) {
             PhoneAudioFocus.Action.REQUEST ->
-                if (usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) {
-                    // 共存模式：不为导航申请焦点（手机要「短暂，压低别人」，申请会让系统压低媒体那一路）；
-                    // 手机系统这时压低了它自己的音乐，开补偿窗口把媒体数据增益回去。
-                    Log.i(TAG, "[$attemptId] 手机要导航焦点：共存模式下不申请，播报与音乐同音量混合")
+                if (usage == AudioUsage.NAVIGATION && prefs.navDuckMedia) {
+                    // 增益补偿模式：不为导航申请焦点（申请会让车机再压低媒体那一路）；
+                    // 手机系统压低了它自己的音乐，开补偿窗口把媒体数据增益回去。
+                    Log.i(TAG, "[$attemptId] 手机要导航焦点：增益补偿已开启，不申请导航焦点并开启音乐增益")
                     synchronized(lock) { openNavWindowLocked() }
                 } else {
                     controller.phoneRequested(usage, AudioFocusPolicy.Gain.ofPhoneFocusType(message.focusType))
@@ -442,7 +642,7 @@ internal class AudioOutput(
             PhoneAudioFocus.Action.ABANDON -> {
                 // 手机放弃了导航焦点：只标记，不立刻收窗——队列里可能还压着一段压低的数据，
                 // 等实测幅度真恢复（onMediaRms）才收，消除播报结尾的坑。
-                if (usage == AudioUsage.NAVIGATION && !prefs.navDuckMedia) synchronized(lock) {
+                if (usage == AudioUsage.NAVIGATION && prefs.navDuckMedia) synchronized(lock) {
                     navAbandoned = true
                     navAbandonedAt = SystemClock.elapsedRealtime()
                 }
@@ -520,7 +720,9 @@ internal class AudioOutput(
         }
         stream.player = AudioPlayer(format, stream, chosen, usage)
         volumes[usage]?.let { stream.player.setVolume(it) }
-        if (usage == AudioUsage.MEDIA) stream.player.setCompensation(mediaCompensation)
+        if (usage == AudioUsage.MEDIA) {
+            stream.player.setCompensation(if (prefs.navDuckMedia) mediaCompensation else 1f)
+        }
         streams[key] = stream
         Log.i(
             TAG,
@@ -559,6 +761,9 @@ internal class AudioOutput(
 
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L
+
+        /** 分通道状态周期日志最小间隔。 */
+        private const val CHANNEL_MONITOR_INTERVAL_MS = 2_000L
 
         /** 共存补偿：实测手机把音乐压到 20%（约 -14dB），增益最多补到 5.5 倍留点余量。 */
         private const val COMPENSATION_MAX = 5.5f

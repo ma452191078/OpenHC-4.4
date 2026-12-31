@@ -147,6 +147,11 @@ class ReceiverSession internal constructor(
     private var hisightHost = ""
     private var hisightPort = 0
     private var hisightEnded = false
+
+    private var touchViaDmsdp = false
+    private var touchDownTimeNs = 0L
+    private var lastTouchEventTimeNs = 0L
+    private var lastTouchChannel: String? = null
     private var playAccepted = false
 
     /** SETUP 给出的回控端口，等视频连上后再连；0 表示没有待连的。 */
@@ -404,8 +409,60 @@ class ReceiverSession internal constructor(
     fun sendInput(input: HiSightInput): List<SessionOutput> {
         if (ended || hisightEnded) return emptyList()
         val hs = hisight ?: return emptyList()
+        if (input is HiSightInput.Touch && input.points.isNotEmpty()) return sendTouch(input, hs)
         val outputs = hs.sendInput(input)
         val out = Out()
+        for (o in outputs) if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
+        return out.list
+    }
+
+    /**
+     * 触摸走官方车机的 DMSDP module 1 / type 4（MotionEvent 注入），主页的地图悬浮窗卡片走这条注入路径；
+     * DMSDP 控制通道还没加密好时回退 UIBC。同一次手势的 DOWN/MOVE/UP 固定在同一通道，避免触点状态错乱。
+     */
+    private fun sendTouch(touch: HiSightInput.Touch, hs: HiSightLayer): List<SessionOutput> {
+        val d = dmsdp
+        val canDmsdp = d != null && d.controlEncrypted
+        val action = touch.action
+        val down = HiSightInput.Touch.Action.DOWN
+        val up = HiSightInput.Touch.Action.UP
+        if (touchViaDmsdp && action != down && !canDmsdp) {
+            touchViaDmsdp = false
+            return emptyList()
+        }
+        val useDmsdp = if (action == down) canDmsdp else touchViaDmsdp && canDmsdp
+        if (useDmsdp) {
+            val nowNs = System.nanoTime()
+            val downNs = if (action == down || touchDownTimeNs == 0L) nowNs else touchDownTimeNs
+            val eventNs = maxOf(nowNs, lastTouchEventTimeNs + 1_000_000L)
+            val bytes = MotionEventParcel.encode(touch, downNs, eventNs)
+            touchDownTimeNs = downNs
+            lastTouchEventTimeNs = eventNs
+            touchViaDmsdp = action != up
+            return session { out ->
+                if ("DMSDP" != lastTouchChannel) {
+                    lastTouchChannel = "DMSDP"
+                    diag(SessionLayer.DMSDP, "触摸经 DMSDP module 1 / type 4 注入（官方 MotionEvent 通道）", out)
+                }
+                if (action != HiSightInput.Touch.Action.MOVE) {
+                    val first = touch.points.first()
+                    diag(SessionLayer.DMSDP, "触摸(DMSDP) $action (${first.x},${first.y}) 触点=${touch.points.size}", out)
+                }
+                handleDmsdp(
+                    call(SessionLayer.DMSDP) {
+                        d!!.sendDeviceData(MotionEventParcel.MODULE_HICAR, MotionEventParcel.TYPE_MOTION_EVENT, bytes)
+                    },
+                    out,
+                )
+            }
+        }
+        val outputs = hs.sendInput(touch)
+        touchViaDmsdp = false
+        val out = Out()
+        if ("UIBC" != lastTouchChannel) {
+            lastTouchChannel = "UIBC"
+            diag(SessionLayer.HISIGHT, "触摸经 UIBC 通道发送（DMSDP 控制连接未加密）", out)
+        }
         for (o in outputs) if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
         return out.list
     }

@@ -1062,10 +1062,17 @@ class WirelessController(
             return
         }
         val adapter = BluetoothStatus.adapter(app)
-        val name = adapter?.let { phoneName(it, address) }
-        if (name == null) {
-            Log.i(TAG, "${if (adapter == null) "车机没有蓝牙" else "读不到这台手机的蓝牙名"}，不拨（$why）")
+        if (adapter == null) {
+            Log.i(TAG, "车机没有蓝牙，不拨（$why）")
             return giveUp()
+        }
+        // 车机重启后蓝牙缓存里没有这台手机的名字（手机还没连过车机），getName() 会返回 null；
+        // 这时用配对成功时记下的名字，实在没有再用蓝牙地址——这个名字只是请手机开认证子通道时的业务标签，手机原样回送。
+        val adapterName = phoneName(adapter, address)
+        val savedName = wirelessPrefs.phoneName(address)
+        val name = adapterName ?: savedName ?: address
+        if (adapterName == null) {
+            Log.i(TAG, "读不到这台手机的蓝牙名，改用${if (savedName != null) "配对时记下的名字" else "蓝牙地址"}（$why）")
         }
         cancelAutoRetry()
         val target = ReconnectTarget(address, name)

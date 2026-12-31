@@ -56,6 +56,10 @@ class WirelessPreferences(context: Context) {
     /** 最近一次用无线连成功的手机（大写的蓝牙地址）：打开本应用时拨它。 */
     val lastPhone: String? get() = knownPhoneList.lastOrNull()
 
+    /** 配对成功时记下的这台手机的蓝牙名称；老记录或当时读不到时为 null。 */
+    fun phoneName(address: String): String? =
+        prefs.getString(nameKey(address), null)?.takeIf { it.isNotBlank() }
+
     /**
      * 配对成功过的设备，按配对（最近一次连成功）时间倒序，最近那台在最前，即 [lastPhone] 那台。
      * 「设置 → 设备」用它列出来给车主看、删。

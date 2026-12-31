@@ -30,6 +30,8 @@ import io.github.gcbond.openhc.connection.EndCause
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
+import io.github.gcbond.openhc.core.auth.AuthFailure
+import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.WirelessPreferences
@@ -1366,10 +1368,17 @@ internal fun wirelessNoticeText(context: Context, notice: WirelessNotice): Strin
         context.getString(R.string.wireless_notice_ended, wirelessEndCauseText(context, notice.cause))
 }
 
-/** 无线结束原因一句话。各类型自带的 toString 已是中文（不含密钥和设备标识），直接用。 */
+/** 无线结束原因一句话。认证失败按原因给车主能照做的说法；其余类型自带的 toString 已是中文（不含密钥和设备标识），直接用。 */
 private fun wirelessEndCauseText(context: Context, cause: WirelessEndCause): String = when (cause) {
     WirelessEndCause.UserStop -> context.getString(R.string.end_user_stop)
-    is WirelessEndCause.Session -> cause.reason.toString()
+    is WirelessEndCause.Session -> when (val reason = cause.reason) {
+        is WirelessEndReason.AuthFailed -> when (reason.failure) {
+            AuthFailure.NotTrusted -> context.getString(R.string.wireless_end_not_trusted)
+            is AuthFailure.ConnectionClosed -> context.getString(R.string.wireless_end_auth_closed)
+            else -> context.getString(R.string.wireless_end_auth_failed, reason.failure.toString())
+        }
+        else -> reason.toString()
+    }
     is WirelessEndCause.Failure -> cause.message
 }
 

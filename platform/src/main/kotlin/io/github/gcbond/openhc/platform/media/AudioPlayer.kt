@@ -61,6 +61,8 @@ class AudioPlayer(
             val performanceMode: Int?,
             /** 这一路实际走了哪条路（指定的声道号、导航那一路的属性，见 [PcmTrack.Built.route]），普通情况为空。 */
             val attributesNote: String = "",
+            /** 按老式 stream type 建音轨时的流号；安卓 8.0 起按属性建（未指定声道号）为 null。 */
+            val streamType: Int? = null,
         ) : Event() {
             private fun millis(frames: Long) = AudioTuning.millisFor(sampleRate, frames)
 
@@ -77,6 +79,7 @@ class AudioPlayer(
                     "申请 $requestedBytes 字节（${millis(requestedBytes.toLong() / frameBytes)}ms），" +
                     "实际 $bufferFrames 帧 = ${bufferFrames.toLong() * frameBytes} 字节（${millis(bufferFrames.toLong())}ms）$capacity；" +
                     "性能模式 $mode（${if (lowLatencyRequested) "申请了低延迟" else "没申请低延迟"}）" +
+                    (streamType?.let { "；stream type $it" } ?: "") +
                     (if (attributesNote.isNotEmpty()) "；音轨属性 $attributesNote" else "")
             }
         }
@@ -155,6 +158,17 @@ class AudioPlayer(
      */
     @Volatile
     private var compensation = 1f
+
+    /** 当前请求写到音轨上的音量（1 = 原样），供诊断监控读取。 */
+    val volume: Float get() = requestedVolume
+
+    /** 当前 PCM 补偿增益（1 = 不补偿），供诊断监控读取。 */
+    val compensationGain: Float get() = compensation
+
+    /** 按老式 stream type 建音轨时的实际流号；未建音轨或按 AudioAttributes 建时为 null。 */
+    @Volatile
+    var trackStreamType: Int? = null
+        private set
 
     // ---------------- 以下只在播放线程上访问 ----------------
     private var track: AudioTrack? = null
@@ -320,6 +334,7 @@ class AudioPlayer(
         }
         val created = built.track
         track = created
+        trackStreamType = built.streamType
         trackRate = sampleRate
         trackChannels = channels
         trackFrameBytes = frameBytes
@@ -344,6 +359,7 @@ class AudioPlayer(
                 lowLatencyRequested = built.lowLatencyRequested,
                 performanceMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) created.performanceMode else null,
                 attributesNote = built.route,
+                streamType = built.streamType,
             ),
         )
         return created

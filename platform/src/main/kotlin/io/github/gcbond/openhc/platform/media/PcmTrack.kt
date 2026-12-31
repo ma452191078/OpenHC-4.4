@@ -24,6 +24,8 @@ object PcmTrack {
         val lowLatencyRequested: Boolean,
         /** 指定的声道号被系统拒绝，退回了按用途建。 */
         val streamRejected: Boolean,
+        /** 按老式 stream type 建音轨时的流号；安卓 8.0 起按 AudioAttributes 建（非指定声道号）时为 null。 */
+        val streamType: Int? = null,
     )
 
     /**
@@ -43,7 +45,13 @@ object PcmTrack {
         if (choice != AudioStreamChoice.AUTO) {
             val byNumber = byStreamNumber(choice, sampleRate, channelMask, bufferBytes)
             byNumber.getOrNull()?.let { track ->
-                return Built(track, "声道 $choice 号（按号建，没有低延迟输出）", lowLatencyRequested = false, streamRejected = false)
+                return Built(
+                    track,
+                    "声道 $choice 号（按号建，没有低延迟输出）",
+                    lowLatencyRequested = false,
+                    streamRejected = false,
+                    streamType = choice,
+                )
             }
             val why = byNumber.exceptionOrNull()
             rejection = "声道 $choice 号被系统拒绝（${why?.javaClass?.simpleName}：${why?.message}），改按用途建"
@@ -58,7 +66,13 @@ object PcmTrack {
                 throw IllegalStateException("AudioTrack 没有初始化成功")
             }
             val route = rejection ?: "安卓 4.4：按用途走旧 stream type（${usage.legacyStreamType()}），没有低延迟输出"
-            return Built(track, route, lowLatencyRequested = false, streamRejected = rejection != null)
+            return Built(
+                track,
+                route,
+                lowLatencyRequested = false,
+                streamRejected = rejection != null,
+                streamType = usage.legacyStreamType(),
+            )
         }
         val attrs = usage.trackAttributes()
         val builder = AudioTrack.Builder()
