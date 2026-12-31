@@ -40,13 +40,27 @@ object BluetoothAddressPolicy {
     }
 
     /**
-     * 无线连接用的地址：系统里读到的优先，读不到才用手填的。二维码里的地址手机要拿去直接连车机蓝牙，
-     * 必须是车机真实地址；有线那边手填优先（可以借它换一个身份），无线不行。
+     * 无线连接用的地址：二维码里的地址手机要拿去直接连车机蓝牙，必须是车机真实地址。
+     * 先挑不像编出来的（本地管理位为 0，芯片出厂地址）：系统读到的真实地址 > 手填的真实地址；
+     * 都像是编出来的（或读不到）再按系统优先、手填兜底。有线那边手填优先（可以借它换一个身份），无线不同。
      */
     fun chooseForWireless(systemProperty: String?, manual: String?): BluetoothChoice {
-        normalize(systemProperty)?.let { return BluetoothChoice(it, BluetoothSource.SYSTEM_PROPERTY) }
-        normalize(manual)?.let { return BluetoothChoice(it, BluetoothSource.MANUAL) }
+        val system = normalize(systemProperty)
+        val manualAddress = normalize(manual)
+        if (system != null && !isLocallyAdministered(system)) return BluetoothChoice(system, BluetoothSource.SYSTEM_PROPERTY)
+        if (manualAddress != null && !isLocallyAdministered(manualAddress)) return BluetoothChoice(manualAddress, BluetoothSource.MANUAL)
+        if (system != null) return BluetoothChoice(system, BluetoothSource.SYSTEM_PROPERTY)
+        if (manualAddress != null) return BluetoothChoice(manualAddress, BluetoothSource.MANUAL)
         return BluetoothChoice(null, BluetoothSource.UNAVAILABLE)
+    }
+
+    /**
+     * 从几处候选地址里挑真实地址：按给定顺序取第一个本地管理位为 0 的；都是编出来的就取第一个合法地址；
+     * 都不合法返回 null。有的车机属性里写的是随机/编造的地址，手机按二维码连不上，适配器或设置表里的才是真实地址。
+     */
+    fun preferReal(candidates: List<String?>): String? {
+        val valid = candidates.mapNotNull { normalize(it) }
+        return valid.firstOrNull { !isLocallyAdministered(it) } ?: valid.firstOrNull()
     }
 
     /** 第一个字节的「本地管理」位为 1：这类地址是软件编出来的，不会是蓝牙芯片的出厂地址。 */

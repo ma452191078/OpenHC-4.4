@@ -21,30 +21,25 @@ internal object DeviceInfo {
     private const val SETTING_KEY = "bluetooth_address"
 
     /**
-     * 依次从三处读车机自己的蓝牙地址，读不到返回 null：
-     * 1. 系统属性 [BluetoothAddressPolicy.SYSTEM_PROPERTY_KEY]（部分车机写在属性里）；
-     * 2. 设置表 `Settings.Secure` 的 `bluetooth_address`（安卓 6 起蓝牙协议栈把真实地址写在这里，
-     *    `BluetoothAdapter.getAddress()` 只给占位值，这里绕过它拿真实地址；个别 ROM 拦第三方读取，就当没有）；
-     * 3. 蓝牙适配器地址（安卓 6.0 以下直接可用）。
+     * 从三处读车机自己的蓝牙地址，按 [BluetoothAddressPolicy.preferReal] 挑真实地址（优先本地管理位为 0 的），
+     * 都读不到返回 null：
+     * 1. 蓝牙适配器地址（安卓 6.0 以下直接可用，就是手机能连上的那个地址）；
+     * 2. 系统属性 [BluetoothAddressPolicy.SYSTEM_PROPERTY_KEY]（部分车机写在属性里，个别车机写的是编造地址）；
+     * 3. 设置表 `Settings.Secure` 的 `bluetooth_address`（蓝牙协议栈落库的真实地址，个别 ROM 拦第三方读取）。
      */
     fun systemBluetoothAddress(context: Context): String? {
-        val fromProperty = systemPropertyBluetoothAddress()
-        if (fromProperty != null) {
-            Log.i(TAG, "[蓝牙地址] 系统属性 ${BluetoothAddressPolicy.SYSTEM_PROPERTY_KEY} 读到 ${MacText.mask(fromProperty)}")
-            return fromProperty
-        }
-        val fromSetting = settingBluetoothAddress(context)
-        if (fromSetting != null) {
-            Log.i(TAG, "[蓝牙地址] 设置表 bluetooth_address 读到 ${MacText.mask(fromSetting)}")
-            return fromSetting
-        }
         val fromAdapter = adapterBluetoothAddress(context)
+        val fromProperty = systemPropertyBluetoothAddress()
+        val fromSetting = settingBluetoothAddress(context)
+        val picked = BluetoothAddressPolicy.preferReal(listOf(fromAdapter, fromProperty, fromSetting))
         Log.i(
             TAG,
-            "[蓝牙地址] 系统属性和设置表都没读到；蓝牙适配器（SDK ${Build.VERSION.SDK_INT}）" +
-                if (fromAdapter != null) "读到 ${MacText.mask(fromAdapter)}" else "也没读到",
+            "[蓝牙地址] 适配器（SDK ${Build.VERSION.SDK_INT}）=${MacText.mask(fromAdapter)}，" +
+                "系统属性 ${BluetoothAddressPolicy.SYSTEM_PROPERTY_KEY}=${MacText.mask(fromProperty)}，" +
+                "设置表 bluetooth_address=${MacText.mask(fromSetting)}，" +
+                "采用=${MacText.mask(picked)}",
         )
-        return fromAdapter
+        return picked
     }
 
     /**
@@ -77,19 +72,10 @@ internal object DeviceInfo {
     // 已按 SDK 分流并捕获 SecurityException；LOCAL_MAC_ADDRESS 是系统权限，普通应用拿不到，这里只是尽力读取。
     @SuppressLint("MissingPermission")
     private fun adapterBluetoothAddress(context: Context): String? {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-            Log.i(TAG, "[蓝牙地址] SDK ${android.os.Build.VERSION.SDK_INT} ≥ 23，不读适配器地址（系统只给占位值）")
-            return null
-        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) return null
         return try {
             val adapter = BluetoothStatus.adapter(context)
-            if (adapter == null) {
-                Log.w(TAG, "[蓝牙地址] 蓝牙适配器不可用：这台机器没有蓝牙，或蓝牙服务暂时断开")
-                null
-            } else {
-                Log.i(TAG, "[蓝牙地址] 适配器状态 ${adapter.state}（12 开，10 关）")
-                adapter.address?.takeIf { it.isNotBlank() }
-            }
+            adapter?.address?.takeIf { it.isNotBlank() }
         } catch (e: SecurityException) {
             Log.w(TAG, "[蓝牙地址] 读适配器地址被拒：${e.message}")
             null

@@ -772,10 +772,15 @@ class WirelessController(
                 )
                 return blocked(kind, WirelessNotice.BluetoothAddressMissing, AutoHold.BLUETOOTH_ADDRESS_MISSING)
             }
-        // 无线用系统里读到的真实地址；手填的只在读不到时用。手填的像编出来的地址时，界面提醒一句。
+        // 无线优先用系统里读到的真实地址（本地管理位为 0）；系统读到的像是编出来的地址时，改用手填的真实地址。
+        // 手填的像编出来的地址时，界面提醒一句。
         val manual = BluetoothAddressPolicy.normalize(settings.manualBluetoothAddress)
-        if (bluetooth.source == BluetoothSource.SYSTEM_PROPERTY && manual != null && manual != address) {
-            Log.i(TAG, "手填的蓝牙地址和系统里读到的不同：无线用系统里的真实地址，手填的只用于有线")
+        if (manual != null && manual != address) {
+            if (bluetooth.source == BluetoothSource.SYSTEM_PROPERTY) {
+                Log.i(TAG, "手填的蓝牙地址和系统里读到的不同：无线用系统里读到的真实地址，手填的只用于有线")
+            } else if (systemAddress != null) {
+                Log.w(TAG, "系统读到的蓝牙地址像是编出来的（本地管理位为 1），无线改用手填的地址 ${MacText.mask(manual)}")
+            }
         }
         val addressMismatch = bluetooth.source == BluetoothSource.MANUAL && BluetoothAddressPolicy.isLocallyAdministered(address)
         if (addressMismatch) {
