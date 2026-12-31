@@ -38,6 +38,37 @@ class WirelessMessagesTest {
         assertNull(empty.supports5g)
         assertNull(empty.channels5g)
         assertNull(empty.connectedFrequencyMhz)
+        assertTrue(empty.otherFields.isEmpty())
+    }
+
+    @Test
+    fun capabilityRepeatedAndUnknownTagsKeepLastValueAndOrder() {
+        val bytes = ByteWriter()
+            .ea(3).ea(0).ea(3).ea(1)
+            .ea(30).ea(7).ea(31).ea(8).ea(30).ea(9)
+            .ea(7).ea(0).ea(7).ea(2412)
+            .toByteArray()
+        val cap = DataChannelMessages.parseCapability(bytes)
+        assertEquals(true, cap.supports2g)
+        assertEquals(2412, cap.connectedFrequencyMhz)
+        assertNull(cap.supports5g)
+        assertEquals(listOf(30, 31), cap.otherFields.keys.toList())
+        assertEquals(mapOf(30 to 9, 31 to 8), cap.otherFields)
+    }
+
+    @Test
+    fun capabilityMalformedAndFuzzInputsAlwaysTerminate() {
+        assertFailsWith<MalformedMessageException> { DataChannelMessages.parseCapability(hex("01")) }
+        assertFailsWith<MalformedMessageException> { DataChannelMessages.parseCapability(hex("050000")) }
+        val random = java.util.Random(42)
+        repeat(5000) {
+            val raw = ByteArray(random.nextInt(65)).also { b -> random.nextBytes(b) }
+            try {
+                DataChannelMessages.parseCapability(raw)
+            } catch (expected: MalformedMessageException) {
+                // 非法字节串允许报格式错误，但不允许死循环或抛其它未预期异常。
+            }
+        }
     }
 
     @Test

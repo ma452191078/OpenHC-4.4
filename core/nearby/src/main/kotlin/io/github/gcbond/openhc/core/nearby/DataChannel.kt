@@ -33,7 +33,7 @@ class WifiCapability(
     otherFields: Map<Int, Int> = emptyMap(),
 ) {
     /** 不认识的 tag 和它的值。 */
-    val otherFields: Map<Int, Int> = LinkedHashMap(otherFields)
+    val otherFields: Map<Int, Int> = if (otherFields.isEmpty()) emptyMap() else LinkedHashMap(otherFields)
 
     /** 位图里已知含义的 5 GHz 信道；没有 tag 5 时为 null。 */
     val channels5g: Set<Int>? get() = channelBitmap?.let { WifiChannels.channelsOf(it) }
@@ -113,22 +113,45 @@ internal object DataChannelMessages {
 
     fun parseCapability(bytes: ByteArray): WifiCapability {
         val r = ByteReader(bytes)
-        val values = LinkedHashMap<Int, Int>()
+        // 已知 tag 直接读进局部变量，不过 Map、不用捕获 Map 的局部函数：避免老系统 ART 上复杂的
+        // LinkedHashMap put/remove/再拷贝链路。未识别的 tag 才放进惰性创建的 map。
+        var owner: Boolean? = null
+        var client: Boolean? = null
+        var g2: Boolean? = null
+        var g5: Boolean? = null
         var bitmap: Long? = null
+        var dual: Boolean? = null
+        var freq: Int? = null
+        var others: LinkedHashMap<Int, Int>? = null
+        // 每轮至少消耗 tag 的 1 个字节（值/位图另算），步数不可能超过字节数；硬上限兜底防死循环。
+        var budget = bytes.size
         while (r.remaining > 0) {
+            if (budget-- <= 0) throw MalformedMessageException("WiFi 能力串解析步数超过输入长度")
             val tag = r.ea()
-            if (tag == TAG_CHANNEL_BITMAP) bitmap = readBitmap(r) else values[tag] = r.ea()
+            when (tag) {
+                TAG_GROUP_OWNER -> owner = r.ea() != 0
+                TAG_GROUP_CLIENT -> client = r.ea() != 0
+                TAG_2G -> g2 = r.ea() != 0
+                TAG_5G -> g5 = r.ea() != 0
+                TAG_CHANNEL_BITMAP -> bitmap = readBitmap(r)
+                TAG_DUAL_BAND -> dual = r.ea() != 0
+                TAG_CONNECTED_FREQUENCY -> freq = r.ea()
+                else -> {
+                    val value = r.ea()
+                    if (others == null) others = LinkedHashMap()
+                    others[tag] = value
+                }
+            }
         }
-        fun flag(tag: Int): Boolean? = values.remove(tag)?.let { it != 0 }
         return WifiCapability(
-            canBeGroupOwner = flag(TAG_GROUP_OWNER),
-            canBeGroupClient = flag(TAG_GROUP_CLIENT),
-            supports2g = flag(TAG_2G),
-            supports5g = flag(TAG_5G),
+            canBeGroupOwner = owner,
+            canBeGroupClient = client,
+            supports2g = g2,
+            supports5g = g5,
             channelBitmap = bitmap,
-            dualBand = flag(TAG_DUAL_BAND),
-            connectedFrequencyMhz = values.remove(TAG_CONNECTED_FREQUENCY),
-            otherFields = values,
+            dualBand = dual,
+            connectedFrequencyMhz = freq,
+            otherFields = others ?: emptyMap(),
         )
     }
 
