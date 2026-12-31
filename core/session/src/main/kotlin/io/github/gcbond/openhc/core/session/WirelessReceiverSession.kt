@@ -120,8 +120,14 @@ class WirelessReceiverSession internal constructor(
     /** 主动回连：等手机应答（或等手机上的确认）的截止时间。 */
     private var reconnectDeadline: Long? = null
 
-    /** 自动回连握手超时后已经重试的次数：手机 HiCar 服务偶尔醒来慢，再拨一次往往就能续上。 */
-    private var reconnectHandshakeRetries = 0
+    /** 主动回连当前试到 [RECONNECT_CANDIDATE_CHANNELS] 的第几个（-1 表示还没开始）。 */
+    private var reconnectChannelIndex = -1
+
+    /** 当前候选通道连接/握手阶段的截止时间；连上后收紧为握手窗口。 */
+    private var reconnectChannelDeadline: Long? = null
+
+    /** 当前控制连接是否已完成 Nearby 握手（握手前的断连/超时用于换下一个候选通道）。 */
+    private var nearbyHandshakeDone = false
 
     /** 主动回连：手机暂时拒绝过、正在等手机上的确认。 */
     private var awaitingPhone = false
@@ -162,7 +168,7 @@ class WirelessReceiverSession internal constructor(
             if (ended) return null
             val handshake = nearby?.takeIf { control?.state == State.OPEN }?.nextTickAtMillis
             return listOfNotNull(
-                handshake, pairingDeadline, reconnectDeadline, authAcceptDeadline, authDeadline, networkDeadline, joinDeadline, wired?.nextTickAtMillis,
+                handshake, pairingDeadline, reconnectDeadline, reconnectChannelDeadline, authAcceptDeadline, authDeadline, networkDeadline, joinDeadline, wired?.nextTickAtMillis,
             ).minOrNull()
         }
 
@@ -192,11 +198,7 @@ class WirelessReceiverSession internal constructor(
         started = true
         reconnect = ReconnectTarget(address, phoneName.toByteArray(Charsets.UTF_8))
         return session(nowMillis) { out ->
-            val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
-            control = ep
-            out.add(
-                WirelessAction.ConnectRfcomm(ep.id, WirelessChannel.BLUETOOTH_CONTROL, address, NearbySession.BLUETOOTH_SERVICE_UUID, null),
-            )
+            startNextReconnectChannel(nowMillis, out)
         }
     }
 
@@ -264,6 +266,7 @@ class WirelessReceiverSession internal constructor(
         ep.state = State.OPEN
         when (ep) {
             control -> {
+                if (!nearbyHandshakeDone) reconnectChannelDeadline = nowMillis + RECONNECT_CHANNEL_HANDSHAKE_MILLIS
                 out.add(WirelessEvent.PhoneBluetoothConnected(target.address))
                 val layer = layers.bluetoothNearby(initiator = true)
                 nearby = layer
@@ -318,6 +321,11 @@ class WirelessReceiverSession internal constructor(
                 close(ep, out)
                 when {
                     phoneOnWifi -> diag(SessionLayer.SESSION, "蓝牙控制通道被手机关闭（WiFi 已接上，会话继续）", out)
+                    reconnect != null && !authSucceeded && !awaitingPhone && !nearbyHandshakeDone -> {
+                        if (!startNextReconnectChannel(nowMillis, out)) {
+                            finish(WirelessEndReason.ReconnectFailed("手机关了蓝牙控制通道"), nowMillis, out)
+                        }
+                    }
                     reconnect != null && !authSucceeded -> finish(
                         WirelessEndReason.ReconnectFailed(if (awaitingPhone) "手机上没确认（关了连接）" else "手机关了蓝牙控制通道"),
                         nowMillis, out,
@@ -357,7 +365,13 @@ class WirelessReceiverSession internal constructor(
             }
             ep === control && reconnect != null && !authSucceeded -> {
                 val what = if (ep.state == State.OPENING) "连不上手机" else "蓝牙控制通道出错"
-                finish(WirelessEndReason.ReconnectFailed("$what：$message"), nowMillis, out)
+                if (!nearbyHandshakeDone) {
+                    if (!startNextReconnectChannel(nowMillis, out)) {
+                        finish(WirelessEndReason.ReconnectFailed("$what：$message"), nowMillis, out)
+                    }
+                } else {
+                    finish(WirelessEndReason.ReconnectFailed("$what：$message"), nowMillis, out)
+                }
             }
             ep === network -> {
                 val what = if (ep.state == State.OPENING) "建网失败" else "网络出错"
@@ -401,6 +415,15 @@ class WirelessReceiverSession internal constructor(
                 WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "配对就绪 ${config.timeouts.pairingReadyMillis / 1000} 秒内没有手机连上"),
                 nowMillis, out,
             )
+        }
+        if (reconnect != null && !authSucceeded && !nearbyHandshakeDone && due(reconnectChannelDeadline, nowMillis)) {
+            reconnectChannelDeadline = null
+            if (!startNextReconnectChannel(nowMillis, out)) {
+                finish(
+                    WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后握手没完成（已试完候选 RFCOMM 通道）"),
+                    nowMillis, out,
+                )
+            }
         }
         if (due(reconnectDeadline, nowMillis)) {
             finish(WirelessEndReason.ReconnectFailed(if (awaitingPhone) "手机上一直没确认" else "手机一直没回应"), nowMillis, out)
@@ -461,24 +484,19 @@ class WirelessReceiverSession internal constructor(
             when (o) {
                 is BluetoothOutput.Send -> write(control, o.bytes, out)
                 is BluetoothOutput.HandshakeCompleted -> {
+                    nearbyHandshakeDone = true
+                    reconnectChannelDeadline = null
                     out.add(WirelessEvent.BluetoothHandshakeCompleted(o.encrypted))
                     if (reconnect != null) requestAuthChannel(nowMillis, out)
                 }
                 BluetoothOutput.HandshakeTimedOut -> {
-                    val target = reconnect
-                    if (target != null && !authSucceeded && reconnectHandshakeRetries < MAX_RECONNECT_HANDSHAKE_RETRIES) {
-                        reconnectHandshakeRetries++
-                        diag(SessionLayer.NEARBY, "蓝牙控制通道握手超时，重试（第 $reconnectHandshakeRetries 次）", out)
-                        close(control, out)
-                        nearby = null
-                        val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
-                        control = ep
-                        reconnectDeadline = null
-                        out.add(
-                            WirelessAction.ConnectRfcomm(
-                                ep.id, WirelessChannel.BLUETOOTH_CONTROL, target.address, NearbySession.BLUETOOTH_SERVICE_UUID, null,
-                            ),
-                        )
+                    if (reconnect != null && !authSucceeded && !nearbyHandshakeDone) {
+                        if (!startNextReconnectChannel(nowMillis, out)) {
+                            finish(
+                                WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${NearbySession.HANDSHAKE_TIMEOUT_MILLIS / 1000} 秒内握手没完成"),
+                                nowMillis, out,
+                            )
+                        }
                     } else {
                         finish(
                             WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "连上后 ${NearbySession.HANDSHAKE_TIMEOUT_MILLIS / 1000} 秒内握手没完成"),
@@ -559,6 +577,33 @@ class WirelessReceiverSession internal constructor(
     }
 
     // ---------------- 车机主动回连 ----------------
+
+    /**
+     * 主动回连依次试候选 RFCOMM 通道：4.4 车机 SDP 查不到手机 FE35 时，通道 7 虽然能连上 socket，
+     * 但可能是别的蓝牙服务（永远不回 Nearby 握手）。每个候选通道连不上或握不上手都换下一个，
+     * 真连到 FE35 后握手完成即停止轮换。
+     */
+    private fun startNextReconnectChannel(nowMillis: Long, out: Out): Boolean {
+        val target = reconnect ?: return false
+        val nextIndex = reconnectChannelIndex + 1
+        if (nextIndex >= RECONNECT_CANDIDATE_CHANNELS.size) return false
+        reconnectChannelIndex = nextIndex
+        nearbyHandshakeDone = false
+        reconnectDeadline = null
+        reconnectChannelDeadline = nowMillis + RECONNECT_CHANNEL_CONNECT_MILLIS
+        close(control, out)
+        nearby = null
+        val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
+        control = ep
+        val channel = RECONNECT_CANDIDATE_CHANNELS[nextIndex]
+        diag(SessionLayer.NEARBY, "主动回连试 RFCOMM 通道 $channel（候选 ${nextIndex + 1}/${RECONNECT_CANDIDATE_CHANNELS.size}）", out)
+        out.add(
+            WirelessAction.ConnectRfcomm(
+                ep.id, WirelessChannel.BLUETOOTH_CONTROL, target.address, NearbySession.BLUETOOTH_SERVICE_UUID, channel,
+            ),
+        )
+        return true
+    }
 
     private fun requestAuthChannel(nowMillis: Long, out: Out) {
         val target = checkNotNull(reconnect)
@@ -897,9 +942,11 @@ class WirelessReceiverSession internal constructor(
     override fun toString() =
         "WirelessReceiverSession(已结束=$ended, 认证=$authSucceeded, 频率=$negotiatedFrequency, WiFi 已接上=$phoneOnWifi)"
 
-    private companion object {
-        /** 自动回连握手超时后最多重试几次（总尝试 = 1 + 这个数）。 */
-        private const val MAX_RECONNECT_HANDSHAKE_RETRIES = 2
+    companion object {
+        /** 车机主动回连的候选 RFCOMM 通道（4.4 手机 FE35 常见在 7/8/9/10 一带，含相邻通道容错）。 */
+        val RECONNECT_CANDIDATE_CHANNELS = intArrayOf(7, 8, 9, 10, 11, 6, 12, 5, 13, 14)
+        private const val RECONNECT_CHANNEL_CONNECT_MILLIS = 8_000L
+        private const val RECONNECT_CHANNEL_HANDSHAKE_MILLIS = 3_000L
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }

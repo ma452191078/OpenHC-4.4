@@ -263,7 +263,8 @@ class DimMediaClient(context: Context) {
             lastTurnSignature = signature
             Log.i(TAG, "仪表盘导航已更新：state=${turn.turnState} arrow=${turn.arrow2} 路名=${turn.streetName3} 下一点=${turn.distanceToNextGuidance9}m 终点=${turn.distance5}m")
         } catch (t: Throwable) {
-            Log.w(TAG, "推送仪表盘导航失败：${t.javaClass.simpleName} ${t.message}")
+            // 必须兜住 Error（例如 ROM 同名类链接差异），绝不能让协议线程未捕获闪退整个应用。
+            Log.w(TAG, "推送仪表盘导航失败：${t.javaClass.name} ${t.message}")
         }
     }
 

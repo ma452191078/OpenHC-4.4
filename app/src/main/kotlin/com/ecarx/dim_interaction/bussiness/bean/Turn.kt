@@ -21,25 +21,9 @@ class Turn : Parcelable {
     var nameOfSource8: String? = null
     var distanceToNextGuidance9: String? = null
 
+    // 只声明无参构造：车机 ROM 里同名系统类的构造签名只有 () 和 10 参版本，
+    // 父类加载器优先加载系统类时，自造 7 参构造会抛 NoSuchMethodError。赋值一律用属性 setter。
     constructor()
-
-    constructor(
-        turnState: Int,
-        arrow2: Int,
-        streetName3: String?,
-        distance5: String?,
-        timeEstimated7: String?,
-        nameOfSource8: String?,
-        distanceToNextGuidance9: String?,
-    ) {
-        this.turnState = turnState
-        this.arrow2 = arrow2
-        this.streetName3 = streetName3
-        this.distance5 = distance5
-        this.timeEstimated7 = timeEstimated7
-        this.nameOfSource8 = nameOfSource8
-        this.distanceToNextGuidance9 = distanceToNextGuidance9
-    }
 
     @Suppress("DEPRECATION")
     constructor(source: Parcel) {

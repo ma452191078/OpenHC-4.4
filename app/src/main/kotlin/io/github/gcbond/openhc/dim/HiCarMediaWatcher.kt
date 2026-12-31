@@ -59,23 +59,28 @@ class HiCarMediaWatcher(private val dim: DimMediaClient) {
 
     /** 一条 517 正文：`type` = create/update/remove，`navData` 里是转向、道路、剩余距离等。 */
     fun onNavigation(json: String) {
-        val fields = DimTurnMapper.fromJson(json)
-        if (fields == null) {
-            Log.i(TAG, "HiCar 导航报文无可投放内容（原文=${json.trimEnd('\u0000').take(300)}）")
-            return
-        }
-        if (fields.turnState == Turn.STATE_END) {
-            Log.i(TAG, "HiCar 导航结束：清除仪表盘导航卡片")
+        try {
+            val fields = DimTurnMapper.fromJson(json)
+            if (fields == null) {
+                Log.i(TAG, "HiCar 导航报文无可投放内容（原文=${json.trimEnd('\u0000').take(300)}）")
+                return
+            }
+            if (fields.turnState == Turn.STATE_END) {
+                Log.i(TAG, "HiCar 导航结束：清除仪表盘导航卡片")
+                dim.updateNavigation(fields.toTurn())
+                return
+            }
+            Log.i(
+                TAG,
+                "HiCar 导航投放仪表：箭头=${fields.arrow}｜路名=${fields.streetName}｜" +
+                    "下一动作=${fields.nextDistanceMeters}m｜全程=${fields.totalDistanceMeters}m｜" +
+                    "剩余=${fields.timeSeconds}s",
+            )
             dim.updateNavigation(fields.toTurn())
-            return
+        } catch (t: Throwable) {
+            // 跑在 OpenHC-Wireless 协议线程上，Error 也不能漏出去把进程搞崩。
+            Log.w(TAG, "处理 517 导航投屏异常：${t.javaClass.name} ${t.message}")
         }
-        Log.i(
-            TAG,
-            "HiCar 导航投放仪表：箭头=${fields.arrow}｜路名=${fields.streetName}｜" +
-                "下一动作=${fields.nextDistanceMeters}m｜全程=${fields.totalDistanceMeters}m｜" +
-                "剩余=${fields.timeSeconds}s｜来源=${fields.sourceName}",
-        )
-        dim.updateNavigation(fields.toTurn())
     }
 
     private fun push() {
