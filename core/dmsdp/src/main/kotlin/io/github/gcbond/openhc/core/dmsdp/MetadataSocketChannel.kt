@@ -3,10 +3,12 @@ package io.github.gcbond.openhc.core.dmsdp
 import io.github.gcbond.openhc.core.common.codec.JsonCodec
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import java.security.GeneralSecurityException
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
+import org.bouncycastle.crypto.engines.AESEngine
+import org.bouncycastle.crypto.modes.GCMBlockCipher
+import org.bouncycastle.crypto.modes.GCMModeCipher
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.KeyParameter
+import java.security.SecureRandom
 
 /**
  * 手机 `SocketDataChannel`（独立元数据 TCP 通道）的帧编解码。
@@ -18,10 +20,15 @@ import javax.crypto.spec.SecretKeySpec
  * `type(LE32) ‖ len(LE32) ‖ 载荷(len 字节)`，其中 `len` 是加密后的载荷字节数；
  * 载荷为 `IV(12 字节) ‖ AES-128-GCM 密文+16 字节认证标签`，密钥就是 16 字节 DMSDP 会话密钥。
  *
+ * AES-GCM 使用 BouncyCastle 轻量级实现：安卓 4.4 自带 JCA provider 不识别 `GCMParameterSpec`
+ * （init 直接抛异常），不用 JCA Cipher 才能同时保证解密与回 ACK 加密在 4.4 上可用。
+ *
  * 本类只做字节处理，不碰 socket；内部缓存跨 feed 的不完整帧。不是线程安全的。
  */
 internal class MetadataSocketChannel(sessionKey: ByteArray) {
-    private val key = SecretKeySpec(sessionKey.copyOf(), "AES")
+    private val keyBytes = sessionKey.copyOf()
+    private val keyParam = KeyParameter(keyBytes)
+    private val random = SecureRandom()
     private var pending = ByteArray(0)
 
     val bufferedSize: Int get() = pending.size
@@ -69,36 +76,43 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
     /** 加密并封装一条帧：`type(LE32) ‖ len(LE32) ‖ IV(12) ‖ 密文+tag`。 */
     fun encode(type: Int, plain: ByteArray): ByteArray {
         require(type > 0) { "type 必须为正数: $type" }
-        val encrypted = try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            val iv = cipher.iv
-            val body = cipher.doFinal(plain)
-            iv + body
-        } catch (e: GeneralSecurityException) {
-            throw IllegalStateException("元数据帧加密失败", e)
+        val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
+        val cipherAndTag = try {
+            val cipher = newGcm(true, iv)
+            val out = ByteArray(cipher.getOutputSize(plain.size))
+            val n = cipher.processBytes(plain, 0, plain.size, out, 0)
+            out.copyOf(n + cipher.doFinal(out, n))
+        } catch (e: Exception) {
+            throw DecodeException("元数据帧加密失败：${e.javaClass.simpleName}", e)
         }
-        val out = ByteArray(8 + encrypted.size)
+        val bodyLen = iv.size + cipherAndTag.size
+        val out = ByteArray(8 + bodyLen)
         writeLe32(type, out, 0)
-        writeLe32(encrypted.size, out, 4)
-        System.arraycopy(encrypted, 0, out, 8, encrypted.size)
+        writeLe32(bodyLen, out, 4)
+        System.arraycopy(iv, 0, out, 8, IV_BYTES)
+        System.arraycopy(cipherAndTag, 0, out, 8 + IV_BYTES, cipherAndTag.size)
         return out
     }
 
     private fun decrypt(merged: ByteArray, bodyStart: Int, bodyLen: Int): ByteArray {
         val iv = merged.copyOfRange(bodyStart, bodyStart + IV_BYTES)
         val cipherTextLen = bodyLen - IV_BYTES
-        try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-            return cipher.doFinal(merged, bodyStart + IV_BYTES, cipherTextLen)
-        } catch (e: GeneralSecurityException) {
-            throw DecodeException("元数据帧 GCM 解密/认证失败（len=$bodyLen）", e)
+        return try {
+            val cipher = newGcm(false, iv)
+            val out = ByteArray(cipher.getOutputSize(cipherTextLen))
+            val n = cipher.processBytes(merged, bodyStart + IV_BYTES, cipherTextLen, out, 0)
+            out.copyOf(n + cipher.doFinal(out, n))
+        } catch (e: Exception) {
+            throw DecodeException("元数据帧 GCM 解密/认证失败（len=$bodyLen，${e.javaClass.simpleName}）", e)
         }
     }
 
+    private fun newGcm(forEncryption: Boolean, iv: ByteArray): GCMModeCipher =
+        GCMBlockCipher.newInstance(AESEngine.newInstance()).apply {
+            init(forEncryption, AEADParameters(keyParam, GCM_TAG_BITS, iv))
+        }
+
     companion object {
-        private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val IV_BYTES = 12
         private const val GCM_TAG_BITS = 128
         private const val GCM_TAG_BYTES = 16

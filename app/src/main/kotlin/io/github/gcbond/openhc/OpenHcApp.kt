@@ -69,7 +69,7 @@ class OpenHcApp : MultiDexApplication() {
         LogRecorder.start(this)
         // 4.4 很多 ROM 没有 /dev/log/crash：默认异常处理器之外再同步落盘一份 Java 崩溃堆栈。
         LogRecorder.installCrashHandler()
-        // 仪表盘多媒体通道：连上后等 HiCar 通道喂媒体信息（标题在投放时固定为「HiCar」）。
+        // 仪表盘通道（媒体+导航）：连上后接收 HiCar 515/517 元数据并投到仪表盘。
         dimMedia.start()
         // 调试探针（仅 debug 包）：adb 广播触发 HiCar 元数据请求，用来确认 514/515 走哪个 module/type。
         if (BuildConfig.DEBUG) startAaProbe()

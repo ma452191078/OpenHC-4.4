@@ -31,3 +31,6 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+# ECARX 仪表盘 AIDL 与 Parcelable（Binder 事务码与 CREATOR 反射/跨进程约定）。
+-keep class com.ecarx.dim_interaction.bussiness.bean.** { *; }

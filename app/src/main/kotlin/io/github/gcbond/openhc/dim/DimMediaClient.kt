@@ -13,7 +13,9 @@ import android.util.Log
 import com.ecarx.dim_interaction.bussiness.bean.IAdapterDI
 import com.ecarx.dim_interaction.bussiness.bean.IMediaDI
 import com.ecarx.dim_interaction.bussiness.bean.IMediaDiListener
+import com.ecarx.dim_interaction.bussiness.bean.INavigationDI
 import com.ecarx.dim_interaction.bussiness.bean.Media
+import com.ecarx.dim_interaction.bussiness.bean.Turn
 
 /**
  * 一条要投到仪表盘的媒体信息。[coverPath] 传本机图片的绝对路径（会以 file:// 交给车机服务端读取）。
@@ -59,11 +61,18 @@ class DimMediaClient(context: Context) {
     @Volatile
     private var mediaDI: IMediaDI? = null
 
+    @Volatile
+    private var navigationDI: INavigationDI? = null
+
     /** 还没连上时先记下最新一条，连上后补发。 */
     @Volatile
     private var pending: DimMediaInfo? = null
 
+    @Volatile
+    private var pendingTurn: Turn? = null
+
     private var lastSignature: String? = null
+    private var lastTurnSignature: String? = null
     private var bindRequested = false
     private var listener: IMediaDiListener? = null
 
@@ -83,29 +92,43 @@ class DimMediaClient(context: Context) {
 
         override fun onServiceDisconnected(name: ComponentName?) {
             mediaDI = null
+            navigationDI = null
         }
     }
 
     /** 绑定仪表盘服务；重复调用无副作用。 */
     fun start() {
         if (bindRequested) return
+        bindRequested = bindDiServer(APP_TYPE_TOTAL)
+        if (!bindRequested) {
+            bindRequested = bindDiServer(APP_TYPE_MEDIA)
+        }
+        if (!bindRequested) Log.i(TAG, "本机没有 ECARX 仪表盘服务，跳过")
+    }
+
+    private fun bindDiServer(appType: String): Boolean {
         val intent = Intent().apply {
             component = ComponentName(SERVICE_PACKAGE, SERVICE_CLASS)
-            putExtra(EXTRA_APP_TYPE, APP_TYPE_MEDIA)
+            putExtra(EXTRA_APP_TYPE, appType)
         }
-        bindRequested = try {
+        return try {
             app.bindService(intent, connection, Context.BIND_AUTO_CREATE)
         } catch (t: Throwable) {
-            Log.i(TAG, "绑定仪表盘服务失败：${t.javaClass.simpleName} ${t.message}")
+            Log.i(TAG, "绑定仪表盘服务失败（app_type=$appType）：${t.javaClass.simpleName} ${t.message}")
             false
         }
-        if (!bindRequested) Log.i(TAG, "本机没有 ECARX 仪表盘多媒体服务，跳过")
     }
 
     /** 推送当前媒体信息；内容没变时只更新进度。任意线程可调。 */
     fun update(info: DimMediaInfo) {
         pending = info
         post { push(info) }
+    }
+
+    /** 推送一条导航转向（turnState=3 表示结束并清除导航卡片）。任意线程可调。 */
+    fun updateNavigation(turn: Turn) {
+        pendingTurn = turn
+        post { pushTurn(turn) }
     }
 
     /** 只更新播放进度（毫秒）。任意线程可调。 */
@@ -125,33 +148,58 @@ class DimMediaClient(context: Context) {
     }
 
     private fun onConnected(binder: IBinder) {
-        val di = resolveMediaDI(binder) ?: run {
-            Log.w(TAG, "服务返回的 binder 既不是 IAdapterDI 也不是 IMediaDI")
+        val descriptor = interfaceDescriptorOf(binder)
+        var media: IMediaDI? = null
+        var nav: INavigationDI? = null
+        // DiServer.onBind 只执行一次并缓存 binder：优先按官方 SDK 的整包接口同时取媒体与导航子接口。
+        if (descriptor != DESC_NAV) {
+            try {
+                IAdapterDI.Stub.asInterface(binder)?.getIMediaDI()?.let { b ->
+                    val bd = interfaceDescriptorOf(b.asBinder())
+                    if (bd == null || bd == DESC_MEDIA) media = b
+                }
+            } catch (t: Throwable) {
+                Log.d(TAG, "整包接口 getIMediaDI 不可用：${t.javaClass.simpleName}")
+            }
+        }
+        if (descriptor != DESC_MEDIA) {
+            try {
+                IAdapterDI.Stub.asInterface(binder)?.getINavigationDI()?.let { b ->
+                    val bd = interfaceDescriptorOf(b.asBinder())
+                    if (bd == null || bd == DESC_NAV) nav = b
+                }
+            } catch (t: Throwable) {
+                Log.d(TAG, "整包接口 getINavigationDI 不可用：${t.javaClass.simpleName}")
+            }
+        }
+        if (media == null && descriptor != DESC_NAV) {
+            media = try { IMediaDI.Stub.asInterface(binder) } catch (_: Throwable) { null }
+        }
+        if (nav == null && descriptor != DESC_MEDIA) {
+            nav = try { INavigationDI.Stub.asInterface(binder) } catch (_: Throwable) { null }
+        }
+        mediaDI = media
+        navigationDI = nav
+        if (media == null && nav == null) {
+            Log.w(TAG, "仪表盘 binder 既不是 IAdapterDI 也不是媒体/导航接口：$descriptor")
             return
         }
-        mediaDI = di
         try {
             registerListener()
             pending?.let { push(it) }
-            Log.i(TAG, "仪表盘媒体通道已连上")
+            pendingTurn?.let { pushTurn(it) }
+            Log.i(TAG, "仪表盘通道已连上：媒体=${media != null}，导航=${nav != null}")
         } catch (t: Throwable) {
-            Log.w(TAG, "仪表盘媒体通道初始化失败：${t.javaClass.simpleName} ${t.message}")
+            Log.w(TAG, "仪表盘通道初始化失败：${t.javaClass.simpleName} ${t.message}")
         }
     }
 
-    /** 服务端 binder 可能是整包接口，也可能是媒体接口，两种都试。 */
-    private fun resolveMediaDI(binder: IBinder): IMediaDI? {
+    private fun interfaceDescriptorOf(binder: IBinder?): String? =
         try {
-            IAdapterDI.Stub.asInterface(binder).getIMediaDI()?.let { return it }
-        } catch (t: Throwable) {
-            Log.d(TAG, "不是整包接口：${t.javaClass.simpleName}")
-        }
-        return try {
-            IMediaDI.Stub.asInterface(binder)
-        } catch (t: Throwable) {
+            binder?.interfaceDescriptor
+        } catch (_: Throwable) {
             null
         }
-    }
 
     private fun registerListener() {
         val callback = onSwitchSource ?: return
@@ -184,8 +232,7 @@ class DimMediaClient(context: Context) {
                 albumCover2 = info.coverPath?.let { Uri.parse("file://$it") }
                 currentSource8 = " "
                 albumName9 = info.album
-                // 拿不到手机侧真实元数据（515/517）：仪表盘标题固定显示「HiCar」。
-                songTitle10 = FIXED_TITLE
+                songTitle10 = info.title
                 artistName11 = info.artist
                 sourceIcon17 = info.mediaType
             }
@@ -206,14 +253,31 @@ class DimMediaClient(context: Context) {
         }
     }
 
+    private fun pushTurn(turn: Turn) {
+        val di = navigationDI ?: return
+        val signature = "${turn.turnState}\u0000${turn.arrow2}\u0000${turn.streetName3}\u0000" +
+            "${turn.distance5}\u0000${turn.timeEstimated7}\u0000${turn.distanceToNextGuidance9}"
+        if (signature == lastTurnSignature) return
+        try {
+            di.turnByTurn(turn)
+            lastTurnSignature = signature
+            Log.i(TAG, "仪表盘导航已更新：state=${turn.turnState} arrow=${turn.arrow2} 路名=${turn.streetName3} 下一点=${turn.distanceToNextGuidance9}m 终点=${turn.distance5}m")
+        } catch (t: Throwable) {
+            Log.w(TAG, "推送仪表盘导航失败：${t.javaClass.simpleName} ${t.message}")
+        }
+    }
+
     private companion object {
         const val TAG = "OpenHC-Dim"
-
-        /** 仪表盘媒体标题固定为「HiCar」：当前车型拿不到手机侧真实媒体元数据。 */
-        const val FIXED_TITLE = "HiCar"
         const val SERVICE_PACKAGE = "com.ecarx.dim_interaction"
         const val SERVICE_CLASS = "com.ecarx.dim_interaction.server.DiServer"
         const val EXTRA_APP_TYPE = "app_type"
+
+        /** 官方客户端 SDK 统一使用的整包 app_type，可同时拿到 IAdapterDI 的媒体和导航接口。 */
+        const val APP_TYPE_TOTAL = "com.ecarx.di_server"
         const val APP_TYPE_MEDIA = "com.ecarx.media_center"
+
+        const val DESC_MEDIA = "com.ecarx.dim_interaction.bussiness.bean.IMediaDI"
+        const val DESC_NAV = "com.ecarx.dim_interaction.bussiness.bean.INavigationDI"
     }
 }

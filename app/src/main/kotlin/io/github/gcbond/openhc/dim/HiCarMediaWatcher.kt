@@ -1,6 +1,7 @@
 package io.github.gcbond.openhc.dim
 
 import android.util.Log
+import com.ecarx.dim_interaction.bussiness.bean.Turn
 import org.json.JSONObject
 
 /**
@@ -58,20 +59,23 @@ class HiCarMediaWatcher(private val dim: DimMediaClient) {
 
     /** 一条 517 正文：`type` = create/update/remove，`navData` 里是转向、道路、剩余距离等。 */
     fun onNavigation(json: String) {
-        val text = json.trimEnd('\u0000')
-        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
-        val nav = obj.optJSONObject("navData")
-        if (nav == null) {
-            Log.i(TAG, "HiCar 导航状态：${obj.optString("type")}（原文=${text.take(300)}）")
+        val fields = DimTurnMapper.fromJson(json)
+        if (fields == null) {
+            Log.i(TAG, "HiCar 导航报文无可投放内容（原文=${json.trimEnd('\u0000').take(300)}）")
+            return
+        }
+        if (fields.turnState == Turn.STATE_END) {
+            Log.i(TAG, "HiCar 导航结束：清除仪表盘导航卡片")
+            dim.updateNavigation(fields.toTurn())
             return
         }
         Log.i(
             TAG,
-            "HiCar 导航：${obj.optString("type")}｜当前道路=${nav.optString("CurrentRoadName")}｜" +
-                "下一步=${nav.optString("RoadName")} ${nav.optInt("Distance", -1)}m｜" +
-                "转向=${nav.optString("NaviTurnMode")}｜剩余=${nav.optInt("ToDistance", -1)}m/" +
-                "${nav.optInt("RemainingTime", -1)}分｜终点=${nav.optString("DestLocation")}",
+            "HiCar 导航投放仪表：箭头=${fields.arrow}｜路名=${fields.streetName}｜" +
+                "下一动作=${fields.nextDistanceMeters}m｜全程=${fields.totalDistanceMeters}m｜" +
+                "剩余=${fields.timeSeconds}s｜来源=${fields.sourceName}",
         )
+        dim.updateNavigation(fields.toTurn())
     }
 
     private fun push() {

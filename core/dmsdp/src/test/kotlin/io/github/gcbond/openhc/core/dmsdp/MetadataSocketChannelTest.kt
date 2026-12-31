@@ -38,6 +38,36 @@ class MetadataSocketChannelTest {
     }
 
     @Test
+    fun decryptsStandardJcaGcmFrameAndProducesJcaCompatibleAck() {
+        // 模拟手机端 JCA AES/GCM/NoPadding 加出的 236 字节载荷帧（4.4 车机日志里的真实首帧长度）。
+        val plain = """{"MediaData":{"Name":"如果这就是爱情","Artist":"张靓颖","AlbumName":"我相信","TotalTime":283,"ElapsedTime":27,"Status":2}}""".toByteArray()
+        val iv = ByteArray(12) { (it * 7 + 3).toByte() }
+        val jca = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        jca.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(Synthetic.KEY, "AES"), javax.crypto.spec.GCMParameterSpec(128, iv))
+        val sealed = jca.doFinal(plain)
+        val body = iv + sealed
+        val frame = ByteArray(8 + body.size)
+        MetadataSocketChannel.writeLe32(515, frame, 0)
+        MetadataSocketChannel.writeLe32(body.size, frame, 4)
+        body.copyInto(frame, 8)
+
+        val channel = MetadataSocketChannel(Synthetic.KEY)
+        val decoded = channel.feed(frame, 0, frame.size).single()
+        assertEquals(515, decoded.type)
+        assertEquals(String(plain), String(decoded.body))
+
+        // 回给手机的 ACK 也必须能被标准 JCA GCM 解开（4.4 上系统 Cipher 不能用来加密）。
+        val ackFrame = channel.encode(515, """{"MediaDataResp":{"RespCode":100000}}""".toByteArray())
+        val bodyLen = MetadataSocketChannel.readLe32(ackFrame, 4)
+        val bodyStart = 8
+        val ackIv = ackFrame.copyOfRange(bodyStart, bodyStart + 12)
+        val decrypt = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        decrypt.init(javax.crypto.Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(Synthetic.KEY, "AES"), javax.crypto.spec.GCMParameterSpec(128, ackIv))
+        val ackPlain = decrypt.doFinal(ackFrame, bodyStart + 12, bodyLen - 12)
+        assertEquals("""{"MediaDataResp":{"RespCode":100000}}""", String(ackPlain))
+    }
+
+    @Test
     fun wrongKeyOrCorruptedTagFails() {
         val encoder = MetadataSocketChannel(Synthetic.KEY)
         val otherKey = ByteArray(16) { (it + 1).toByte() }
