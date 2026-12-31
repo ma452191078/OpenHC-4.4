@@ -77,7 +77,9 @@ class MetadataSocketChannelTest {
         val sender = MetadataSocketChannel(Synthetic.KEY)
         val mediaFrame = sender.encode(515, """{"MediaData":{"songName":"城府"}}""".toByteArray())
         // 分两段喂入。
-        assertTrue(session.feed(DmsdpChannel.METADATA, mediaFrame.copyOfRange(0, 10), 100_030).isEmpty())
+        val partialOut = session.feed(DmsdpChannel.METADATA, mediaFrame.copyOfRange(0, 10), 100_030)
+        assertTrue(partialOut.filterIsInstance<DmsdpEvent.MediaMetadata>().isEmpty())
+        assertTrue(partialOut.filterIsInstance<DmsdpAction.Send>().isEmpty())
         val mediaOut = session.feed(DmsdpChannel.METADATA, mediaFrame.copyOfRange(10, mediaFrame.size), 100_031)
         val mediaEvent = mediaOut.filterIsInstance<DmsdpEvent.MediaMetadata>().single()
         assertEquals("""{"MediaData":{"songName":"城府"}}""", String(mediaEvent.data))

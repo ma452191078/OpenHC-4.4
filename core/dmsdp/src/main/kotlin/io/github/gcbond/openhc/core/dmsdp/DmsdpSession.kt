@@ -691,8 +691,14 @@ class DmsdpSession(
     }
 
     /** 元数据 socket 的数据出错只关闭重连这条 socket，绝不影响 DMSDP 控制连接和投屏。 */
+    private var metadataFeedDiagCount = 0
+    private var lastMetadataFeedDiagAt = 0L
+
     private fun feedMetadata(data: ByteArray, offset: Int, length: Int, nowMillis: Long, out: Outputs) {
-        if (metadataState != MetadataState.OPEN) return
+        if (metadataState != MetadataState.OPEN) {
+            out.event(DmsdpEvent.MetadataSocketNote("收到 $length 字节但当前状态非 OPEN（$metadataState），丢弃"))
+            return
+        }
         val frames = try {
             metadataSocket.feed(data, offset, length)
         } catch (e: MetadataSocketChannel.DecodeException) {
@@ -702,6 +708,15 @@ class DmsdpSession(
             out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
             metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
             return
+        }
+        metadataFeedDiagCount++
+        if (metadataFeedDiagCount <= 10 || nowMillis - lastMetadataFeedDiagAt >= 5_000) {
+            lastMetadataFeedDiagAt = nowMillis
+            out.event(
+                DmsdpEvent.MetadataSocketNote(
+                    "解析本次 $length 字节得 ${frames.size} 帧，剩余缓存 ${metadataSocket.bufferedSize} 字节，下一段头=${metadataSocket.peekHex()}",
+                ),
+            )
         }
         for (frame in frames) {
             when (frame.type) {

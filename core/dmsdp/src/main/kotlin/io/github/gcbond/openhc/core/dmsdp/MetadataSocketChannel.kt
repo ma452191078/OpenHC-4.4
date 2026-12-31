@@ -26,6 +26,9 @@ internal class MetadataSocketChannel(sessionKey: ByteArray) {
 
     val bufferedSize: Int get() = pending.size
 
+    /** 缓存里下一个待处理帧的前 8 字节（type/len 字段）hex 预览，不足 8 字节时返回已有字节。 */
+    fun peekHex(): String = pending.take(8).joinToString(" ") { "%02X".format(it) }
+
     class Decoded(val type: Int, val body: ByteArray)
 
     /** 解析异常（帧长度非法或 GCM 认证失败）：调用方据此出诊断并关闭这条 socket，不影响 DMSDP 会话。 */

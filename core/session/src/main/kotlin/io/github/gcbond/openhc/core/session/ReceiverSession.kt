@@ -304,7 +304,16 @@ class ReceiverSession internal constructor(
                 dmsdpControl -> feedDmsdp(DmsdpChannel.CONTROL, data, offset, length, nowMillis, out)
                 audioListener?.accept -> feedDmsdp(DmsdpChannel.AUDIO, data, offset, length, nowMillis, out)
                 micListener?.accept -> feedDmsdp(DmsdpChannel.MIC, data, offset, length, nowMillis, out)
-                metadataConn -> feedDmsdp(DmsdpChannel.METADATA, data, offset, length, nowMillis, out)
+                metadataConn -> {
+                    if (metadataReadDiagCount < 10 || nowMillis - lastMetadataReadDiagAt >= 5_000) {
+                        lastMetadataReadDiagAt = nowMillis
+                        val n = minOf(16, length)
+                        val hex = (0 until n).joinToString(" ") { "%02X".format(data[offset + it]) }
+                        diag(SessionLayer.SESSION, "元数据 socket 读到 $length 字节（第 ${metadataReadDiagCount + 1} 次）：$hex", out)
+                    }
+                    metadataReadDiagCount++
+                    feedDmsdp(DmsdpChannel.METADATA, data, offset, length, nowMillis, out)
+                }
                 hisightControl -> {
                     val hs = checkNotNull(hisight)
                     val wallClock = config.wallClock()
@@ -696,6 +705,9 @@ class ReceiverSession internal constructor(
         DmsdpChannel.MIC -> micListener?.accept
         DmsdpChannel.METADATA -> metadataConn
     }
+
+    private var metadataReadDiagCount = 0
+    private var lastMetadataReadDiagAt = 0L
 
     private fun closeMetadata(out: Out) {
         close(metadataConn, out)
