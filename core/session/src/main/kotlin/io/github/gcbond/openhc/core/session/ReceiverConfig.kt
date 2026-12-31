@@ -155,6 +155,8 @@ class ReceiverConfig(
         "CAR_MODE_ID" to identity.host.fullModel,
         "CAR_BRAND" to identity.host.brand,
         "DAY_NIGHT_MODE" to "day",
+        "INPUT_FEATURES" to "1",
+        "PRIMARY_INPUT" to "1",
     )
 
     override fun toString() =

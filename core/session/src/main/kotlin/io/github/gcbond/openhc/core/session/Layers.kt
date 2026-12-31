@@ -69,9 +69,6 @@ internal interface AuthLayer {
 
 internal interface DmsdpLayer {
     val nextTickAtMillis: Long?
-
-    /** DMSDP 控制连接是否已完成加密握手；加密后才能发官方输入注入等 `$` 设备记录。 */
-    val controlEncrypted: Boolean get() = false
     fun feed(channel: DmsdpChannel, data: ByteArray, offset: Int, length: Int, nowMillis: Long): List<DmsdpOutput>
     fun controlListenerReady(port: Int): List<DmsdpOutput>
     fun onConnected(channel: DmsdpChannel, nowMillis: Long): List<DmsdpOutput>
@@ -140,7 +137,6 @@ internal class ProductionLayers(
         val session = DmsdpSession(config.dmsdpConfig(phoneIp, phoneVersion), sessionKey, config.random, audio, mic)
         return object : DmsdpLayer {
             override val nextTickAtMillis: Long? get() = session.nextTickAtMillis
-            override val controlEncrypted: Boolean get() = session.isEncrypted
             override fun feed(channel: DmsdpChannel, data: ByteArray, offset: Int, length: Int, nowMillis: Long) =
                 session.feed(channel, data, offset, length, nowMillis)
             override fun controlListenerReady(port: Int) = session.controlListenerReady(port)

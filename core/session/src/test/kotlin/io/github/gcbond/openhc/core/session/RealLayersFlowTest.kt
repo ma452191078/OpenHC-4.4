@@ -289,10 +289,16 @@ class RealLayersFlowTest {
         assertEquals(pin, reply.getValue("pin_code").jsonPrimitive.content)
         val info = Json.parseToJsonElement(reply.getValue("data").jsonPrimitive.content).jsonObject
         assertEquals(
-            mapOf("CONNECT_ABILITY_KEY" to "2", "CAR_MODE_ID" to "ABCDEF01", "CAR_BRAND" to "OpenHC 测试", "DAY_NIGHT_MODE" to "day"),
+            mapOf(
+                "CONNECT_ABILITY_KEY" to "2", "CAR_MODE_ID" to "ABCDEF01", "CAR_BRAND" to "OpenHC 测试",
+                "DAY_NIGHT_MODE" to "day", "INPUT_FEATURES" to "1", "PRIMARY_INPUT" to "1",
+            ),
             info.mapValues { it.value.jsonPrimitive.content },
         )
-        assertEquals(listOf("CONNECT_ABILITY_KEY", "CAR_MODE_ID", "CAR_BRAND", "DAY_NIGHT_MODE"), info.keys.toList())
+        assertEquals(
+            listOf("CONNECT_ABILITY_KEY", "CAR_MODE_ID", "CAR_BRAND", "DAY_NIGHT_MODE", "INPUT_FEATURES", "PRIMARY_INPUT"),
+            info.keys.toList(),
+        )
     }
 
     @Test

@@ -188,7 +188,6 @@ internal class FakeAuth(private val calls: MutableList<String>) : AuthLayer {
  */
 internal class FakeDmsdp(private val calls: MutableList<String>) : DmsdpLayer {
     override var nextTickAtMillis: Long? = null
-    override var controlEncrypted: Boolean = false
     var onFeed: (DmsdpChannel, String) -> List<DmsdpOutput> = { channel, text ->
         when {
             channel == DmsdpChannel.SESSION && text == "nego" -> listOf(DmsdpAction.OpenControlListener)
@@ -256,14 +255,6 @@ internal class FakeDmsdp(private val calls: MutableList<String>) : DmsdpLayer {
     override fun sendAudioFocus(change: CarAudioFocus): List<DmsdpOutput> {
         calls += "dmsdp.sendAudioFocus(${change.type})"
         return listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "focus:${change.type}".bytes()))
-    }
-
-    var onSendDeviceData: ((Long, Int, ByteArray) -> List<DmsdpOutput>)? = null
-
-    override fun sendDeviceData(module: Long, type: Int, data: ByteArray): List<DmsdpOutput> {
-        calls += "dmsdp.sendDeviceData($module,$type,${data.size})"
-        return onSendDeviceData?.invoke(module, type, data)
-            ?: listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "devdata:$module:$type".bytes()))
     }
 }
 
