@@ -16,8 +16,8 @@ object WirelessNetworkPlan {
     /** 官方本地热点接口（startLocalOnlyHotspot）从安卓 8.0（API 26）起才有；26+ 走官方腿时以它为地板。 */
     const val HOTSPOT_MIN_SDK = 26
 
-    /** 反射腿的地板：4.4～25 没有官方接口，靠反射调隐藏的热点接口开本地热点（LocalHotspot 的反射分支）。 */
-    const val LEGACY_HOTSPOT_MIN_SDK = 19
+    /** 反射腿的地板：4.3～25 没有官方接口，靠反射调隐藏的热点接口开本地热点（LocalHotspot 的反射分支）。 */
+    const val LEGACY_HOTSPOT_MIN_SDK = 18
 
     /** 开热点的时限：间隔最多 3.5 秒 + 系统开热点（实测一两秒）+ 等网卡地址最多 3 秒，再留余量。 */
     const val HOTSPOT_NETWORK_START_MILLIS = 15_000L

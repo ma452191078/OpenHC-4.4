@@ -59,7 +59,8 @@ class ProjectionView @JvmOverloads constructor(
         set(value) {
             if (field == value) return
             field = value
-            if (!isAttachedToWindow) return
+            // isAttachedToWindow 是 API 19 起才有的，用 windowToken 判断（API 1 起可用）。
+            if (windowToken == null) return
             if (value) hideSystemBars() else restoreSystemBars()
         }
 
@@ -212,7 +213,7 @@ class ProjectionView @JvmOverloads constructor(
             if (field == value) return
             field = value
             // 投屏页已挂载时设置也可能由状态刷新带入，立即重新应用系统栏，随后 onLayout 上报新尺寸。
-            if (isAttachedToWindow) hideSystemBars()
+            if (windowToken != null) hideSystemBars()
         }
 
     private fun hideSystemBars() {

@@ -1434,8 +1434,15 @@ class WirelessController(
                 current.metadataGranted = true
                 (app as? OpenHcApp)?.hicarMedia?.onCapability(event.json)
             }
-            is SessionEvent.MediaMetadata -> (app as? OpenHcApp)?.hicarMedia?.onMetadata(event.json)
-            is SessionEvent.NavigationMetadata -> (app as? OpenHcApp)?.hicarMedia?.onNavigation(event.json)
+            is SessionEvent.MediaMetadata -> {
+                current.metadataGranted = true
+                (app as? OpenHcApp)?.hicarMedia?.onMetadata(event.json)
+            }
+            is SessionEvent.NavigationMetadata -> {
+                current.metadataGranted = true
+                (app as? OpenHcApp)?.hicarMedia?.onNavigation(event.json)
+            }
+            is SessionEvent.NavigationFocus -> (app as? OpenHcApp)?.hicarMedia?.onNavigationFocus(event.json)
             is SessionEvent.MessageMetadata -> (app as? OpenHcApp)?.hicarMetadataPrompt?.onMessage(event.json) { bytes ->
                 current.runner.submit { current.bridge.sendDeviceData(event.module, HICAR_TYPE_MESSAGE_METADATA, bytes) }
             }
@@ -1447,14 +1454,22 @@ class WirelessController(
     }
 
     /**
-     * 查询 HiCar 可开放的元数据类型（dataType 514，module 1）。手机之后才会推 515（曲目/进度）。
+     * 查询 HiCar 可开放的元数据类型（dataType 514，module 1）。手机之后才会推 515（曲目/进度）和 517（导航）。
      *
-     * 刚加密完就发时手机有时还不接（实测第一发没有应答），隔 2s、5s 再补发；收到应答就不再发。
+     * 刚加密完就发时手机有时还不接（实测第一发没有应答），隔 2s、5s 再补发；之后每 15s 继续补发直到手机应答
+     * （重连后手机 HiCar 的元数据服务可能晚很久才就绪，之前只发 3 次就放弃，导致重连后仪表一直不显示媒体）。
      */
     private fun requestHiCarMetadata(current: Attempt) = requestHiCarMetadata(current, 0)
 
+    private fun metadataRequestDelayMs(step: Int): Long = when (step) {
+        0 -> 0L
+        1 -> 2_000L
+        2 -> 5_000L
+        else -> 15_000L
+    }
+
     private fun requestHiCarMetadata(current: Attempt, step: Int) {
-        if (step >= HICAR_METADATA_DELAYS_MS.size) return
+        if (step >= HICAR_METADATA_MAX_ATTEMPTS) return
         handler.postDelayed({
             if (current.metadataGranted || current.finished || current !== attempt) return@postDelayed
             val request = hicarMetadataRequest(current.host.fullModel)
@@ -1463,7 +1478,7 @@ class WirelessController(
                 current.runner.submit { current.bridge.sendDeviceData(module, HICAR_TYPE_METADATA_ABILITY, request) }
             }
             requestHiCarMetadata(current, step + 1)
-        }, HICAR_METADATA_DELAYS_MS[step])
+        }, metadataRequestDelayMs(step))
     }
 
     private fun prepareDecoder(current: Attempt, video: VideoParameters) {
@@ -1521,6 +1536,8 @@ class WirelessController(
         if (current.tearingDown) return
         current.tearingDown = true
         current.inputReady = false
+        // 连接结束：仪表盘上由本应用投放的导航卡片要撤掉，不能一直停在最后一次的状态。
+        (app as? OpenHcApp)?.hicarMedia?.onConnectionEnded()
         MediaKeys.gone(current.keys)
         // 1. 协议层：会话按顺序收尾（TEARDOWN、关蓝牙、拆 WiFi 网络）；已经结束时立即返回，否则最多阻塞几秒。
         current.runner.close()
@@ -1843,7 +1860,8 @@ class WirelessController(
         val PROJECT_ACTION_FOREGROUND = "{\"ProjectAction\":{\"Background\":false}}".toByteArray(Charsets.UTF_8)
 
         /** 514 查询的重试节奏（毫秒）：连上后立即发一次，手机没接就隔 2s、5s 再补。 */
-        val HICAR_METADATA_DELAYS_MS = longArrayOf(0L, 2_000L, 5_000L)
+        /** 元数据能力请求最多发多少次（0/2/5s 三次，之后每 15s 一次，约 9 分钟）。 */
+        const val HICAR_METADATA_MAX_ATTEMPTS = 40
 
         /** 消息元数据（隐私授权弹窗）的 dataType，车机回 MessageDataResp 时用同一个类型与 module。 */
         private const val HICAR_TYPE_MESSAGE_METADATA = 531

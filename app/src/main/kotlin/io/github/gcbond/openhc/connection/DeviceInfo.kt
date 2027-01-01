@@ -56,11 +56,9 @@ internal object DeviceInfo {
     private fun systemPropertyBluetoothAddress(): String? = try {
         val get = Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
         (get.invoke(null, BluetoothAddressPolicy.SYSTEM_PROPERTY_KEY) as? String)?.takeIf { it.isNotBlank() }
-    } catch (e: ReflectiveOperationException) {
+    } catch (e: Exception) {
+        // 不用 ReflectiveOperationException（安卓 4.4 起才有），4.3 上捕获它会类找不到。
         Log.w(TAG, "[蓝牙地址] 读系统属性失败：${e.javaClass.simpleName}：${e.message}")
-        null
-    } catch (e: RuntimeException) {
-        Log.w(TAG, "[蓝牙地址] 读系统属性异常：${e.javaClass.simpleName}：${e.message}")
         null
     }
 

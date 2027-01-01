@@ -343,8 +343,8 @@ class LocalHotspotOwner private constructor(context: Context) {
     private fun requestNow() {
         lastFailure = null
         borrowedHotspot = false
-        // 门控：安卓 8.0 起走官方接口；4.4～7.x 没有官方接口，走反射隐藏接口（见 [requestLegacyHotspot]）。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.KITKAT) return rejected("安卓 4.4 以下没有本地热点（需要安卓 4.4 及以上）")
+        // 门控：安卓 8.0 起走官方接口；4.3～7.x 没有官方接口，走反射隐藏接口（见 [requestLegacyHotspot]）。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN_MR2) return rejected("安卓 4.3 以下不支持本地热点（需要安卓 4.3 及以上）")
         val manager = wifi ?: return rejected("拿不到系统的 WiFi 服务")
         // 安卓 8.0 以下（到 5.0 为止）走反射腿：申请、开、读回都在这一条调用里同步完成。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return requestLegacyHotspot(manager)
@@ -599,11 +599,9 @@ class LocalHotspotOwner private constructor(context: Context) {
         // 方法本体抛出来的（例如部分 ROM 在这里拦 SecurityException）：把里面那层原因记下来。
         note("反射调 $name 失败：${e.targetException?.javaClass?.simpleName}：${e.targetException?.message}")
         null
-    } catch (e: ReflectiveOperationException) {
+    } catch (e: Exception) {
         // 找不到方法、访问不了（ROM 删了接口；9.0 起的隐藏接口封锁也落在这里，这条腿只服务 8.0 以下）。
-        note("反射调 $name 失败：${e.javaClass.simpleName}：${e.message}")
-        null
-    } catch (e: RuntimeException) {
+        // 不用 ReflectiveOperationException（安卓 4.4 起才有），4.3 上捕获它会类找不到。
         note("反射调 $name 失败：${e.javaClass.simpleName}：${e.message}")
         null
     }
@@ -829,11 +827,16 @@ class LocalHotspotOwner private constructor(context: Context) {
 
     /** 车机作为终端正连着的 WiFi 的频率（日志用），没连为 0。 */
     @Suppress("DEPRECATION")
-    private fun stationFrequency(): Int = try {
-        val info = wifi?.connectionInfo
-        if (info == null || info.networkId == -1) 0 else info.frequency.coerceAtLeast(0)
-    } catch (e: RuntimeException) {
-        0
+    private fun stationFrequency(): Int {
+        // WifiInfo.getFrequency 是安卓 5.0 起的接口（4.4 的 WifiInfo 里根本没有这个方法），
+        // 低版本直接调会 NoSuchMethodError（Error，catch 不住），必须先判版本。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return 0
+        return try {
+            val info = wifi?.connectionInfo
+            if (info == null || info.networkId == -1) 0 else info.frequency.coerceAtLeast(0)
+        } catch (e: RuntimeException) {
+            0
+        }
     }
 
     /**

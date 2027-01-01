@@ -152,6 +152,13 @@ class ReceiverSession internal constructor(
     private var hisightEnded = false
     private var playAccepted = false
 
+    /** 当前触摸手势是否走 DMSDP 官方注入通道（DOWN 时定下来，整组手势保持一致）。 */
+    private var touchViaDmsdp: Boolean? = null
+    private var touchDownMs = 0L
+
+    /** 上一帧触摸快照的触点，供 DMSDP 注入把多指增减还原成 POINTER_DOWN/POINTER_UP。 */
+    private var touchPoints: List<HiSightInput.Point> = emptyList()
+
     /** SETUP 给出的回控端口，等视频连上后再连；0 表示没有待连的。 */
     private var pendingRemotePort = 0
     private var videoParameters: VideoParameters? = null
@@ -435,6 +442,40 @@ class ReceiverSession internal constructor(
      */
     fun sendInput(input: HiSightInput): List<SessionOutput> {
         if (ended || hisightEnded) return emptyList()
+        if (input is HiSightInput.Touch) {
+            val layer = dmsdp
+            val useDmsdp = when (input.action) {
+                HiSightInput.Touch.Action.DOWN -> {
+                    touchDownMs = System.nanoTime() / 1_000_000L
+                    touchPoints = emptyList()
+                    touchViaDmsdp = layer != null && layer.isEncrypted
+                    touchViaDmsdp == true
+                }
+                else -> touchViaDmsdp == true && layer != null && layer.isEncrypted
+            }
+            if (useDmsdp && layer != null) {
+                val out = Out()
+                try {
+                    handleDmsdp(sendDmsdpTouch(layer, input), out)
+                    if (input.action == HiSightInput.Touch.Action.UP) touchViaDmsdp = null
+                    if (input.action != HiSightInput.Touch.Action.MOVE && input.points.isNotEmpty()) {
+                        val first = input.points.first()
+                        diag(SessionLayer.HISIGHT, "触摸(DMSDP) ${input.action} (${first.x},${first.y}) 触点=${input.points.size}", out)
+                    }
+                    return out.list
+                } catch (e: RuntimeException) {
+                    diag(SessionLayer.DMSDP, "DMSDP 触摸注入发送失败（${describe(e)}），本次手势回退 UIBC", out)
+                    touchViaDmsdp = null
+                    touchPoints = emptyList()
+                    // 继续走下面的 UIBC 兜底发送本次事件。
+                    val hs = hisight ?: return out.list
+                    val outputs = hs.sendInput(input)
+                    for (o in outputs) if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
+                    return out.list
+                }
+            }
+            if (input.action == HiSightInput.Touch.Action.UP) touchViaDmsdp = null
+        }
         val hs = hisight ?: return emptyList()
         val outputs = hs.sendInput(input)
         val out = Out()
@@ -444,6 +485,65 @@ class ReceiverSession internal constructor(
             diag(SessionLayer.HISIGHT, "触摸(UIBC) ${input.action} (${first.x},${first.y}) 触点=${input.points.size}", out)
         }
         return out.list
+    }
+
+    /**
+     * 把一帧触摸快照翻成官方 `DMSDPAdapter.sendHiSightMotionEvent` 的 MotionEvent Parcel（module=1 type=4）：
+     * 单指时 DOWN/MOVE/UP 直接对应；多指增减时用前后快照差补出 POINTER_DOWN/POINTER_UP，保证手机端触点状态正确。
+     */
+    private fun sendDmsdpTouch(layer: DmsdpLayer, touch: HiSightInput.Touch): List<DmsdpOutput> {
+        val nowMs = maxOf(System.nanoTime() / 1_000_000L, touchDownMs)
+        val events = ArrayList<Pair<Int, List<HiSightInput.Point>>>()
+        when (touch.action) {
+            HiSightInput.Touch.Action.DOWN -> {
+                touchPoints = touch.points
+                events += MotionEventParcel.ACTION_DOWN to touch.points
+            }
+            HiSightInput.Touch.Action.MOVE -> {
+                val prev = touchPoints
+                val prevIds = prev.map { it.id }.toSet()
+                val curIds = touch.points.map { it.id }.toSet()
+                val added = touch.points.filter { it.id !in prevIds }
+                if (added.isNotEmpty()) {
+                    val idx = touch.points.indexOfFirst { it.id == added.first().id }
+                    events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_DOWN, idx) to touch.points
+                }
+                val removed = prev.filter { it.id !in curIds }
+                var remaining = prev
+                for (p in removed) {
+                    val idx = remaining.indexOfFirst { it.id == p.id }
+                    if (idx >= 0) {
+                        events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_UP, idx) to remaining
+                        remaining = remaining.filterIndexed { i, _ -> i != idx }
+                    }
+                }
+                if (added.isEmpty() && removed.isEmpty()) {
+                    events += MotionEventParcel.ACTION_MOVE to touch.points
+                } else if (touch.points.isNotEmpty() && added.isEmpty()) {
+                    events += MotionEventParcel.ACTION_MOVE to touch.points
+                }
+                touchPoints = touch.points
+            }
+            HiSightInput.Touch.Action.UP -> {
+                var remaining = touchPoints
+                while (remaining.size > 1) {
+                    val idx = remaining.size - 1
+                    events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_UP, idx) to remaining
+                    remaining = remaining.dropLast(1)
+                }
+                val upPoints = touch.points.ifEmpty { remaining }
+                events += MotionEventParcel.ACTION_UP to upPoints
+                touchPoints = emptyList()
+            }
+        }
+        val outputs = ArrayList<DmsdpOutput>()
+        for ((action, points) in events) {
+            if (points.isEmpty()) continue
+            val synthetic = HiSightInput.Touch(touch.action, points, touch.width, touch.height)
+            val bytes = MotionEventParcel.encode(synthetic, touchDownMs, nowMs, action = action, points = points)
+            outputs += layer.sendDeviceData(MotionEventParcel.MODULE_HICAR, MotionEventParcel.TYPE_MOTION_EVENT, bytes)
+        }
+        return outputs
     }
 
     /**
@@ -670,6 +770,8 @@ class ReceiverSession internal constructor(
                     out.add(SessionEvent.MediaMetadata(o.module, String(o.data, Charsets.UTF_8)))
                 is DmsdpEvent.NavigationMetadata ->
                     out.add(SessionEvent.NavigationMetadata(o.module, String(o.data, Charsets.UTF_8)))
+                is DmsdpEvent.NavigationFocus ->
+                    out.add(SessionEvent.NavigationFocus(o.module, String(o.data, Charsets.UTF_8)))
                 is DmsdpEvent.MessageMetadata ->
                     out.add(SessionEvent.MessageMetadata(o.module, String(o.data, Charsets.UTF_8)))
                 // 投屏服务的前后台切换：202 暂停（用户点了车辆品牌图标等，要回车机界面），203 恢复。

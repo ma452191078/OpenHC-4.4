@@ -229,6 +229,11 @@ sealed class SessionEvent : SessionOutput {
         override fun toString() = "NavigationMetadata(module=$module, ${json.take(160)})"
     }
 
+    /** 手机上报的导航焦点状态（HiCar dataType 503）；`HICAR_STOP` 表示手机端导航已结束。 */
+    class NavigationFocus(val module: Long, val json: String) : SessionEvent() {
+        override fun toString() = "NavigationFocus(module=$module, ${json.take(160)})"
+    }
+
     /** 手机发来的消息元数据弹窗（HiCar dataType 531），需要车机弹窗后回 `MessageDataResp`。 */
     class MessageMetadata(val module: Long, val json: String) : SessionEvent() {
         override fun toString() = "MessageMetadata(module=$module, ${json.take(160)})"

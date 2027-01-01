@@ -85,9 +85,9 @@ class MainActivity : Activity() {
     private val controller: ConnectionController
         get() = (application as OpenHcApp).connection
 
-    /** 5.0 无线恢复：无线控制器；4.4（SDK<21）上直接 null，不去触发 lazy 构建。 */
+    /** 5.0 无线恢复：无线控制器（minSdk 18 起始终可用）。 */
     private val wireless: WirelessController?
-        get() = if (Build.VERSION.SDK_INT >= 19) (application as OpenHcApp).wireless else null
+        get() = (application as OpenHcApp).wireless
 
     private val settings by lazy { AppSettings(this) }
 

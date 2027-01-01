@@ -54,10 +54,8 @@ internal class SilentBootWatch(
         record(BootOutcome.PENDING)
         when {
             route == BootRoute.SILENT_WIRED -> startWired()
-            // 5.0 无线恢复：静默走无线的门与 SilentConnectPolicy 的选路口径对齐（hotspotSupported = 21 起）；
-            // 4.4 上选路根本不会给 SILENT_WIRELESS，这一支不可达——仍防一手，老系统绝不实例化无线调度
-            // （建它会启线程、注册蓝牙广播）。
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT -> app.wireless.onSilentBoot()
+            // 5.0 无线恢复：静默走无线的门与 SilentConnectPolicy 的选路口径对齐（hotspotSupported = 4.3 起）。
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2 -> app.wireless.onSilentBoot()
             else -> return openUi("这台车机开不了无线热点")
         }
         startedAt = SystemClock.elapsedRealtime()
@@ -66,8 +64,8 @@ internal class SilentBootWatch(
 
     /** 和界面上点「开始」一样的顺序：无线在等回连的话先让出，再开始有线。 */
     private fun startWired() {
-        // 5.0 无线恢复：无线调度建在 21 起（与热点支持同口径）；更老的系统上它不存在，也没有人要让出来。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) app.wireless.yieldToWired()
+        // 5.0 无线恢复：无线调度建在 4.3 起（与热点支持同口径）。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) app.wireless.yieldToWired()
         app.connection.start()
     }
 

@@ -918,7 +918,8 @@ class VideoDecoder @JvmOverloads constructor(
             }
         }
         Log.e(TAG, "没有能用的 H.264 解码器（${sps.width}x${sps.height}）")
-        if (placeholder?.surface === surface) closePlaceholderLocked()
+        // ImageReader 是安卓 4.4（API 19）起才有；占位 Surface 只在 23+ 用 ImageReader 建，4.3 上 placeholder 恒为 null。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && placeholder?.surface === surface) closePlaceholderLocked()
         val detail = "${sps.width}x${sps.height}"
         notifyListener { onDecoderUnavailable(detail) }
         requireSyncLocked(ResyncReason.DECODER_ERROR)
@@ -1180,13 +1181,17 @@ class VideoDecoder @JvmOverloads constructor(
     }
 
     private fun closePlaceholderLocked() {
-        placeholder?.let {
-            placeholder = null
-            try {
-                it.close()
-            } catch (e: RuntimeException) {
-                // 关闭失败也不影响后续。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            placeholder?.let {
+                placeholder = null
+                try {
+                    it.close()
+                } catch (e: RuntimeException) {
+                    // 关闭失败也不影响后续。
+                }
             }
+        } else {
+            placeholder = null
         }
         placeholderTextureSurface?.let {
             placeholderTextureSurface = null
@@ -1208,12 +1213,16 @@ class VideoDecoder @JvmOverloads constructor(
         placeholderHeight = 0
     }
 
-    private fun switchOutputLocked(c: MediaCodec, target: Surface): Boolean = try {
-        c.setOutputSurface(target)
-        true
-    } catch (e: RuntimeException) {
-        Log.w(TAG, "切换输出 Surface 失败：${e.message}")
-        false
+    private fun switchOutputLocked(c: MediaCodec, target: Surface): Boolean {
+        // setOutputSurface 是安卓 6.0（API 23）起的接口，老系统不支持中途切换。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return try {
+            c.setOutputSurface(target)
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "切换输出 Surface 失败：${e.message}")
+            false
+        }
     }
 
     private fun releaseQuietly(c: MediaCodec) {

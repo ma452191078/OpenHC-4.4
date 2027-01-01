@@ -131,6 +131,18 @@ class DimMediaClient(context: Context) {
         post { pushTurn(turn) }
     }
 
+    /**
+     * 心跳重发当前媒体与导航卡片（不受去重签名限制）。
+     * 车机仪表在用车模式切换/模板重握手后会清掉卡片，而 DiServer 的导航投屏不参与重发，
+     * 车机自己的媒体中心也可能在抢焦点后把媒体卡片顶掉，靠定时重发把内容补回仪表。
+     */
+    fun refreshDisplayed(media: Boolean, navigation: Boolean) {
+        post {
+            if (media) pending?.let { push(it, force = true) }
+            if (navigation) pendingTurn?.takeIf { it.turnState == NAV_STATE_GUIDANCE }?.let { pushTurn(it, force = true) }
+        }
+    }
+
     /** 只更新播放进度（毫秒）。任意线程可调。 */
     fun updateProgress(positionMs: Long) {
         post {
@@ -140,6 +152,17 @@ class DimMediaClient(context: Context) {
             } catch (t: Throwable) {
                 Log.w(TAG, "更新进度失败：${t.javaClass.simpleName}")
             }
+        }
+    }
+
+    /**
+     * 新连接开始/旧连接结束：清掉去重签名缓存，下次收到同样内容也会重新推一遍。
+     * 不清的话重连后播放同一首歌（歌名、歌手、播放状态都和上次一样）会被当成重复内容跳过，仪表一直不显示。
+     */
+    fun resetSessionCache() {
+        post {
+            lastSignature = null
+            lastTurnSignature = null
         }
     }
 
@@ -217,11 +240,12 @@ class DimMediaClient(context: Context) {
         }
     }
 
-    private fun push(info: DimMediaInfo) {
+    private fun push(info: DimMediaInfo, force: Boolean = false) {
         val di = mediaDI ?: return
         val signature = "${info.title}\u0000${info.artist}\u0000${info.album}\u0000" +
             "${info.playing}\u0000${info.durationMs}\u0000${info.coverPath}"
-        if (signature != lastSignature) {
+        val changed = signature != lastSignature
+        if (changed || force) {
             lastSignature = signature
             val media = Media().apply {
                 baseMediaType = info.mediaType
@@ -240,7 +264,11 @@ class DimMediaClient(context: Context) {
                 // 只在真要显示媒体信息时才动仪表；不声明音源菜单、不切当前音源，
                 // 免得把车机自己的蓝牙音乐/多媒体显示顶掉（4.4 车机上这两项本来就能在仪表显示歌名）。
                 di.updateMediaInfo(media)
-                Log.i(TAG, "仪表盘媒体信息已更新：${info.title} - ${info.artist}")
+                if (changed) {
+                    Log.i(TAG, "仪表盘媒体信息已更新：${info.title} - ${info.artist}")
+                } else {
+                    Log.d(TAG, "仪表盘媒体信息已重发：${info.title} - ${info.artist}")
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "更新媒体信息失败：${t.javaClass.simpleName} ${t.message}")
                 return
@@ -253,15 +281,20 @@ class DimMediaClient(context: Context) {
         }
     }
 
-    private fun pushTurn(turn: Turn) {
+    private fun pushTurn(turn: Turn, force: Boolean = false) {
         val di = navigationDI ?: return
         val signature = "${turn.turnState}\u0000${turn.arrow2}\u0000${turn.streetName3}\u0000" +
             "${turn.distance5}\u0000${turn.timeEstimated7}\u0000${turn.distanceToNextGuidance9}"
-        if (signature == lastTurnSignature) return
+        val changed = signature != lastTurnSignature
+        if (!changed && !force) return
         try {
             di.turnByTurn(turn)
             lastTurnSignature = signature
-            Log.i(TAG, "仪表盘导航已更新：state=${turn.turnState} arrow=${turn.arrow2} 路名=${turn.streetName3} 下一点=${turn.distanceToNextGuidance9}m 终点=${turn.distance5}m")
+            if (changed) {
+                Log.i(TAG, "仪表盘导航已更新：state=${turn.turnState} arrow=${turn.arrow2} 路名=${turn.streetName3} 下一点=${turn.distanceToNextGuidance9}m 终点=${turn.distance5}m")
+            } else {
+                Log.d(TAG, "仪表盘导航已重发：state=${turn.turnState} arrow=${turn.arrow2} 路名=${turn.streetName3}")
+            }
         } catch (t: Throwable) {
             // 必须兜住 Error（例如 ROM 同名类链接差异），绝不能让协议线程未捕获闪退整个应用。
             Log.w(TAG, "推送仪表盘导航失败：${t.javaClass.name} ${t.message}")
@@ -280,5 +313,8 @@ class DimMediaClient(context: Context) {
 
         const val DESC_MEDIA = "com.ecarx.dim_interaction.bussiness.bean.IMediaDI"
         const val DESC_NAV = "com.ecarx.dim_interaction.bussiness.bean.INavigationDI"
+
+        /** 导航卡片“导航中”状态（turnState=1）；结束清卡是 3，心跳只重发导航中的卡片。 */
+        const val NAV_STATE_GUIDANCE = 1
     }
 }

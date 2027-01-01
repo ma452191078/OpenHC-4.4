@@ -52,11 +52,16 @@ object WifiStatus {
      * 但仍然返回当前连接的信息，频率不受隐私限制。
      */
     @Suppress("DEPRECATION")
-    fun stationFrequency(context: Context): Int = try {
-        val info = wifiManager(context)?.connectionInfo
-        if (info == null || info.networkId == -1) 0 else info.frequency.coerceAtLeast(0)
-    } catch (e: RuntimeException) {
-        0
+    fun stationFrequency(context: Context): Int {
+        // WifiInfo.getFrequency 是安卓 5.0 起的接口（4.4 的 WifiInfo 里根本没有这个方法），
+        // 低版本直接调会 NoSuchMethodError（Error，catch 不住），必须先判版本。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return 0
+        return try {
+            val info = wifiManager(context)?.connectionInfo
+            if (info == null || info.networkId == -1) 0 else info.frequency.coerceAtLeast(0)
+        } catch (e: RuntimeException) {
+            0
+        }
     }
 
     private fun locationEnabled(context: Context): Boolean? = try {

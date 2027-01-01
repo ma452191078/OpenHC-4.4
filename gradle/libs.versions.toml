@@ -1,9 +1,9 @@
 [versions]
-# 安卓模块统一的 SDK 版本。4.4 fork：minSdk 19 = 安卓 4.4；无线等功能在 4.4 上整体不可用，
-# 有线链路里个别 API 差异在运行时按系统版本判断处理。
+# 安卓模块统一的 SDK 版本。4.4 fork：minSdk 18 = 安卓 4.3（要求兼容安卓 4.3 及以上）；
+# 高版本 API 差异在运行时按系统版本判断处理。
 compileSdk = "36"
 targetSdk = "36"
-minSdk = "19"
+minSdk = "18"
 agp = "8.11.1"
 kotlin = "2.1.20"
 coroutines = "1.10.2"

@@ -23,6 +23,7 @@ internal object DimTurnMapper {
         val timeSeconds: String,
         val sourceName: String? = null,
         val nextDistanceMeters: String,
+        val rawNaviTurnMode: String = "",
     ) {
         /** 只用无参构造 + 同名 setter，兼容车机系统 classpath 里的同名 Turn。 */
         fun toTurn(): Turn {
@@ -46,7 +47,7 @@ internal object DimTurnMapper {
         } ?: return null
         val type = root.str("type")
         if (type.equals("remove", ignoreCase = true)) {
-            return TurnFields(Turn.STATE_END, ARROW_DEFAULT, "", "0", "0", null, "0")
+            return endFields()
         }
         val nav = root["navData"] as? JsonObject ?: return null
         val roadName = nav.str("RoadName")
@@ -58,13 +59,15 @@ internal object DimTurnMapper {
         val remainingMin = nav.intOr("RemainingTime", -1)
         val toDistance = nav.intOr("ToDistance", -1)
         val street = roadName.ifBlank { currentRoad }
+        val turnMode = nav.str("NaviTurnMode")
         return TurnFields(
             turnState = Turn.STATE_ONGOING_GUIDANCE,
-            arrow = arrowForTurnMode(nav.str("NaviTurnMode")),
+            arrow = resolveArrow(turnMode, street),
             streetName = street,
             totalDistanceMeters = (if (toDistance >= 0) toDistance else 0).toString(),
             timeSeconds = (if (remainingMin > 0) remainingMin.toLong() * 60L else 0L).toString(),
             nextDistanceMeters = (if (distance >= 0) distance else 0).toString(),
+            rawNaviTurnMode = turnMode,
         )
     }
 
@@ -74,11 +77,35 @@ internal object DimTurnMapper {
      * 右前/靠右 105、左后 106、右后 107、掉头 108、直行 109、途经点 110、进/出环岛 111/112（二型 117/118）、
      * 服务区 113、收费站 114、终点 115、隧道 116、掉头二 119、顺行 120。无效值用默认图标 101（不隐藏槽位）。
      */
-    fun arrowForTurnMode(raw: String): Int {
+    /** 撤掉仪表盘导航卡片用的结束字段（turnState=3，服务端立即 dropNavigationScreen）。 */
+    fun endFields(): TurnFields = TurnFields(Turn.STATE_END, ARROW_DEFAULT, "", "0", "0", null, "0")
+
+    /** 503 导航焦点报文是否为导航结束：`{"navFocus":"HICAR_STOP","navPackageName":"..."}`。 */
+    fun isNavigationStopFocus(json: String): Boolean {
+        val root = try {
+            JsonCodec.parse(json.trimEnd('\u0000').trim(), "503 导航焦点") as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return root.str("navFocus").equals("HICAR_STOP", ignoreCase = true)
+    }
+
+    /**
+     * 实际投放用的箭头：先按 `NaviTurnMode` 十六进制码映射（高德实测不支持该字段、固定发 `03E7`，
+     * 会自然落到文字推断）；码为空/无效或未收录时，改从导航提示文字（如「向右转」「左前方行驶」
+     * 「进入无名道路」）推断；仍判断不出就显示直行箭头。
+     * 注意不要回落到 101：车机仪表上 101 显示为格子旗（终点）图标，正常导航中会一直显示成终点。
+     */
+    fun resolveArrow(turnMode: String, instruction: String): Int =
+        arrowFromMode(turnMode) ?: arrowFromInstruction(instruction)
+
+    /** 兼容旧调用/测试：只按转向码映射，无效或未收录给直行箭头（不再是 101 终点旗）。 */
+    fun arrowForTurnMode(raw: String): Int = arrowFromMode(raw) ?: ARROW_STRAIGHT
+
+    private fun arrowFromMode(raw: String): Int? {
         val clean = raw.trim().removePrefix("0x").removePrefix("0X")
-        val code = clean.toIntOrNull(16) ?: return ARROW_DEFAULT
+        val code = clean.toIntOrNull(16) ?: return null
         return when (code) {
-            0x0001 -> 101
             0x0002 -> 102
             0x0003 -> 103
             0x0004 -> 104
@@ -109,11 +136,38 @@ internal object DimTurnMapper {
                 1 -> 109
                 else -> 103
             }
-            else -> ARROW_DEFAULT // 含官方无效值 0x03E7
+            // 0x0001（默认/自车）和 0x03E7（无效）不映射成 101（仪表上是终点旗），交给提示文字判断。
+            else -> null
         }
     }
 
+    /** 转向码无效时从导航提示文字推断箭头（高德 HiCar 实测常只给文字提示、转向码固定 03E7）。 */
+    private fun arrowFromInstruction(text: String): Int {
+        val s = text.trim()
+        if (s.isEmpty()) return ARROW_STRAIGHT
+        when {
+            s.contains("掉头") -> return 108
+            s.contains("左后") -> return 106
+            s.contains("右后") -> return 107
+            s.contains("左前") || s.contains("靠左") || s.contains("偏左") -> return 104
+            s.contains("右前") || s.contains("靠右") || s.contains("偏右") -> return 105
+            s.contains("左转") || s.contains("左拐") -> return 102
+            s.contains("右转") || s.contains("右拐") -> return 103
+            s.contains("环岛") || s.contains("绕行") ->
+                return if (s.contains("驶出") || s.contains("出口")) 112 else 111
+            s.contains("收费站") -> return 114
+            s.contains("服务区") -> return 113
+            s.contains("隧道") -> return 116
+            s.contains("到达目的地") || s.contains("到达终点") || s.contains("终点") -> return 115
+            s.contains("途经") || s.contains("途径") -> return 110
+            s.contains("直行") -> return 109
+        }
+        // 「进入XX路」「沿XX行驶」等继续行驶类提示用直行箭头，不走 101 终点旗。
+        return ARROW_STRAIGHT
+    }
+
     private const val ARROW_DEFAULT = 101
+    private const val ARROW_STRAIGHT = 109
 
     private fun JsonObject.str(key: String): String =
         ((this[key] as? JsonPrimitive)?.content ?: "").trim().let { if (it == "null") "" else it }

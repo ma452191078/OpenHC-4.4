@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.wifi.WifiManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.multidex.MultiDexApplication
@@ -18,7 +19,7 @@ import io.github.gcbond.openhc.startup.ProjectionSurfacer
 import io.github.gcbond.openhc.update.UpdateManager
 import io.github.gcbond.openhc.wireless.WirelessController
 
-/** 4.4 fork：minSdk 19，API 21 以下要靠 MultiDexApplication 拆 dex（bcprov 等依赖超 64k 方法）。 */
+/** 4.4 fork：minSdk 18（安卓 4.3 及以上），API 21 以下要靠 MultiDexApplication 拆 dex（bcprov 等依赖超 64k 方法）。 */
 class OpenHcApp : MultiDexApplication() {
 
     /** 有线投屏的总调度，进程内唯一。 */
@@ -69,6 +70,8 @@ class OpenHcApp : MultiDexApplication() {
         LogRecorder.start(this)
         // 4.4 很多 ROM 没有 /dev/log/crash：默认异常处理器之外再同步落盘一份 Java 崩溃堆栈。
         LogRecorder.installCrashHandler()
+        // 车机 WiFi 开着时老系统开热点容易失败：启动时先请系统关掉 WiFi。
+        turnOffWifiIfEnabled()
         // 仪表盘通道（媒体+导航）：连上后接收 HiCar 515/517 元数据并投到仪表盘。
         dimMedia.start()
         // 调试探针（仅 debug 包）：adb 广播触发 HiCar 元数据请求，用来确认 514/515 走哪个 module/type。
@@ -82,6 +85,22 @@ class OpenHcApp : MultiDexApplication() {
             surfacer.onStateChanged()
         }
         // 4.4 fork：无线只走扫码配对 + 车机主动拨号，不用 BLE 广播。
+    }
+
+    /**
+     * 启动时车机 WiFi 开着就先关掉：4.4 车机 WiFi 开着时开热点会静默失败，无线连接起不来。
+     * 只是发出关闭请求（系统异步关），开热点前还会等它真正关下去；没有权限或系统拒绝时记一行日志，不影响启动。
+     */
+    @Suppress("DEPRECATION")
+    private fun turnOffWifiIfEnabled() {
+        try {
+            val wifi = getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (!wifi.isWifiEnabled) return
+            val accepted = wifi.setWifiEnabled(false)
+            Log.i(TAG, "启动时车机 WiFi 开着：已请求关闭 WiFi（系统接受=$accepted）")
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "启动时关闭车机 WiFi 失败：${e.javaClass.simpleName}：${e.message}")
+        }
     }
 
     /**
@@ -121,6 +140,8 @@ class OpenHcApp : MultiDexApplication() {
     }
 
     private companion object {
+        const val TAG = "OpenHC-App"
+
         /** 有线还没接上手机的阶段：准备中、等插线。 */
         val WIRED_WAITING_PHASES = setOf(Phase.PREPARING, Phase.WAITING_FOR_PHONE)
 

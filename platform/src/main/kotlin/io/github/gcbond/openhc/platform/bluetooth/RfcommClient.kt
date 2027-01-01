@@ -191,11 +191,12 @@ class RfcommClient(
         val client = try {
             val method = BluetoothDevice::class.java.getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
             method.invoke(device, ch) as BluetoothSocket
-        } catch (e: ReflectiveOperationException) {
-            note("按通道号直连的系统接口用不了（${describe(e)}）")
-            return null
         } catch (e: SecurityException) {
             note("按通道号直连被系统拦了（${describe(e)}）")
+            return null
+        } catch (e: Exception) {
+            // 不用 ReflectiveOperationException（安卓 4.4 起才有），4.3 上捕获它会类找不到。
+            note("按通道号直连的系统接口用不了（${describe(e)}）")
             return null
         }
         try {

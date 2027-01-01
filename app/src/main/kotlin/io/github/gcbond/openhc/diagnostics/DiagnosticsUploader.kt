@@ -156,7 +156,8 @@ internal object DiagnosticsUploader {
             conn.doOutput = true
             conn.setRequestProperty("User-Agent", USER_AGENT)
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-            conn.setFixedLengthStreamingMode(total)
+            // setFixedLengthStreamingMode(long) 是安卓 4.4（API 19）起才有的重载，4.3 上用 int 重载（诊断包远小于 2GB）。
+            conn.setFixedLengthStreamingMode(total.toInt())
             conn.outputStream.use { out ->
                 out.write(head)
                 file.inputStream().use { input ->

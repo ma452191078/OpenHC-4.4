@@ -327,6 +327,20 @@ class ControlSessionTest {
     }
 
     @Test
+    fun navigationFocus503IsEmittedForCardClear() {
+        val (session, _) = encryptedSession()
+        val json = "{\"navFocus\":\"HICAR_STOP\",\"navPackageName\":\"com.huawei.hmos.maps.app\"}"
+        val out = session.feed(
+            DmsdpChannel.CONTROL,
+            phone.encryptedRecord(1, 503, json.toByteArray(Charsets.UTF_8)),
+        )
+        val event = assertIs<DmsdpEvent.NavigationFocus>(out.events().single())
+        assertEquals(1L, event.module)
+        assertEquals(json, String(event.data, Charsets.UTF_8))
+        assertTrue(out.sends(DmsdpChannel.CONTROL).isEmpty(), "503 导航焦点不需要车机回包")
+    }
+
+    @Test
     fun messageMetadata531IsEmittedWithoutAutoReply() {
         val (session, _) = encryptedSession()
         val json = "{\"MessageData\":{\"Id\":1020,\"Type\":2,\"MainText\":\"是否允许访问通话数据？\"}}"

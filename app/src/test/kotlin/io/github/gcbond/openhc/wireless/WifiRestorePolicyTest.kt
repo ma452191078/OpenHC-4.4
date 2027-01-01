@@ -84,16 +84,17 @@ class WifiRestorePolicyTest {
     }
 
     @Test
-    fun hotspotSupportedFromKitKat() {
+    fun hotspotSupportedFromJellyBeanMr2() {
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(26))
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(36))
-        // 安卓 4.4（API 19）起可开本地热点：19～25 靠反射腿、26+ 走官方接口；更早的系统用不了无线连接。
+        // 安卓 4.3（API 18）起可开本地热点：18～25 靠反射腿、26+ 走官方接口；更早的系统用不了无线连接。
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(25))
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(23))
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(21))
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(20))
         assertEquals(true, WirelessNetworkPlan.hotspotSupported(19))
-        assertEquals(false, WirelessNetworkPlan.hotspotSupported(18))
+        assertEquals(true, WirelessNetworkPlan.hotspotSupported(18))
+        assertEquals(false, WirelessNetworkPlan.hotspotSupported(17))
     }
 
     @Test

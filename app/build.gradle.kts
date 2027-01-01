@@ -41,7 +41,7 @@ android {
 
     defaultConfig {
         applicationId = "io.github.gcbond.openhc"
-        // 4.4 fork：minSdk 19（安卓 4.4）。API 21 以下要用 legacy multidex 拆 dex。
+        // 4.4 fork：minSdk 18（安卓 4.3 及以上）。API 21 以下要用 legacy multidex 拆 dex。
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
         multiDexEnabled = true

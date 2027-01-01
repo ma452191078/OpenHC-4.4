@@ -583,6 +583,8 @@ class DmsdpSession(
                 sendRecord(record.module, TYPE_AA_NAVIGATION_METADATA, NAVIGATION_METADATA_ACK, out)
                 out.event(DmsdpEvent.NavigationMetadata(record.module, record.data))
             }
+            // 导航焦点状态：HICAR_STOP 表示手机端导航结束，用于撤掉仪表盘导航卡片。
+            record.type == TYPE_AA_NAV_FOCUS -> out.event(DmsdpEvent.NavigationFocus(record.module, record.data))
             record.type == TYPE_AA_MESSAGE_METADATA ->
                 // 531 是车机要画给用户看的授权弹框：按钮选择结果决定 MessageDataResp 里的布尔位，交给上层处理。
                 out.event(DmsdpEvent.MessageMetadata(record.module, record.data))
@@ -729,6 +731,7 @@ class DmsdpSession(
                     out.event(DmsdpEvent.NavigationMetadata(MODULE_MANAGEMENT, frame.body))
                 }
                 TYPE_AA_METADATA_ABILITY -> out.event(DmsdpEvent.MetadataCapability(MODULE_MANAGEMENT, frame.body))
+                TYPE_AA_NAV_FOCUS -> out.event(DmsdpEvent.NavigationFocus(MODULE_MANAGEMENT, frame.body))
                 TYPE_AA_MESSAGE_METADATA -> out.event(DmsdpEvent.MessageMetadata(MODULE_MANAGEMENT, frame.body))
                 else -> out.event(DmsdpEvent.UnhandledDeviceData(MODULE_MANAGEMENT, frame.type, frame.body))
             }
@@ -821,6 +824,7 @@ class DmsdpSession(
 
         /** 消息元数据（隐私授权弹框等）：融合桌面下手机把车机要弹的框发过来，车机回 MessageDataResp。 */
         const val TYPE_AA_MESSAGE_METADATA = 531
+        const val TYPE_AA_NAV_FOCUS = 503
 
         /** 品牌图标（502）：手机来要图标，车机回原始 PNG 二进制。 */
         const val TYPE_AA_BRAND_ICON = 502

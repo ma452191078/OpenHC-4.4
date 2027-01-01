@@ -220,10 +220,8 @@ class WifiDirectGroupOwner(
             WifiP2pConfig().apply {
                 try {
                     WifiP2pConfig::class.java.getField("groupOwnerBand").set(this, frequency)
-                } catch (e: ReflectiveOperationException) {
+                } catch (e: Exception) {
                     // 老系统没有这个字段或反射被挡：配置保持默认，频率交给系统定。
-                } catch (e: RuntimeException) {
-                    // 同上，写不进去就算了。
                 }
             }
         }
@@ -237,9 +235,7 @@ class WifiDirectGroupOwner(
     private fun groupFrequency(group: WifiP2pGroup?): Int = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) group?.frequency ?: 0
         else group?.let { WifiP2pGroup::class.java.getMethod("getFrequency").invoke(it) as? Int ?: 0 } ?: 0
-    } catch (e: ReflectiveOperationException) {
-        0
-    } catch (e: RuntimeException) {
+    } catch (e: Exception) {
         0
     }
 
@@ -452,11 +448,15 @@ class WifiDirectGroupOwner(
 
     /** 车机作为终端正连着的 WiFi 的频率，没连为 0。 */
     @Suppress("DEPRECATION")
-    private fun stationFrequency(): Int = try {
-        val info = (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
-        if (info == null || info.ipAddress == 0) 0 else info.frequency.coerceAtLeast(0)
-    } catch (e: RuntimeException) {
-        0
+    private fun stationFrequency(): Int {
+        // WifiInfo.getFrequency 是安卓 5.0 起的接口，低版本直接调会 NoSuchMethodError（Error，catch 不住）。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return 0
+        return try {
+            val info = (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
+            if (info == null || info.ipAddress == 0) 0 else info.frequency.coerceAtLeast(0)
+        } catch (e: RuntimeException) {
+            0
+        }
     }
 
     private fun ipv4Of(name: String): String? = try {

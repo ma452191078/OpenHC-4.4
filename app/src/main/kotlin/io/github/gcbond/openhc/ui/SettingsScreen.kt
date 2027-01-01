@@ -39,7 +39,7 @@ internal class SettingsScreen(
 
     private val settings = AppSettings(context)
     private val host = ActivitySectionHost(context as Activity)
-    private val wirelessAvailable = Build.VERSION.SDK_INT >= 19
+    private val wirelessAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2
 
     private var current = Nav.PICTURE
 

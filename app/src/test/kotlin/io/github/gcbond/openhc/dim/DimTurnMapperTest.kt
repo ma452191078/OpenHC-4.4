@@ -2,8 +2,10 @@ package io.github.gcbond.openhc.dim
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class DimTurnMapperTest {
 
@@ -55,6 +57,23 @@ class DimTurnMapperTest {
     }
 
     @Test
+    fun detectsNavigationStopFocusAndProvidesEndFields() {
+        // 真机 503 正文：导航结束时手机先发 HICAR_STOP，随后再发 517 remove。
+        assertEquals(
+            true,
+            DimTurnMapper.isNavigationStopFocus("""{"navFocus":"HICAR_STOP","navPackageName":"com.huawei.hmos.maps.app"}"""),
+        )
+        assertEquals(false, DimTurnMapper.isNavigationStopFocus("""{"navFocus":"HICAR","navPackageName":"com.amap.hmapp"}"""))
+        assertEquals(false, DimTurnMapper.isNavigationStopFocus("not json"))
+
+        val end = DimTurnMapper.endFields()
+        assertEquals(3, end.turnState)
+        assertEquals(101, end.arrow)
+        assertEquals("0", end.totalDistanceMeters)
+        assertNull(end.sourceName)
+    }
+
+    @Test
     fun mapsTurnModeHexCodesToPluginArrowIds() {
         assertEquals(109, DimTurnMapper.arrowForTurnMode("0009")) // 直行
         assertEquals(103, DimTurnMapper.arrowForTurnMode("0003")) // 右转
@@ -71,7 +90,43 @@ class DimTurnMapperTest {
         assertEquals(114, DimTurnMapper.arrowForTurnMode("000E")) // 收费站
         assertEquals(115, DimTurnMapper.arrowForTurnMode("000F")) // 终点
         assertEquals(116, DimTurnMapper.arrowForTurnMode("0010")) // 隧道
-        assertEquals(101, DimTurnMapper.arrowForTurnMode("03E7")) // 官方无效值 → 默认图标
-        assertEquals(101, DimTurnMapper.arrowForTurnMode(""))
+        assertEquals(109, DimTurnMapper.arrowForTurnMode("03E7")) // 官方无效值 → 直行箭头（101 在仪表上是终点旗）
+        assertEquals(109, DimTurnMapper.arrowForTurnMode(""))
+        assertEquals(109, DimTurnMapper.arrowForTurnMode("0001")) // 默认/自车图标也不映射成 101 终点旗
+    }
+
+    @Test
+    fun invalidTurnModeFallsBackToInstructionText() {
+        // 高德实测常发 NaviTurnMode=03E7，只能靠 RoadName 文本判断路口箭头。
+        assertEquals(103, DimTurnMapper.resolveArrow("03E7", "向右转"))
+        assertEquals(102, DimTurnMapper.resolveArrow("03E7", "向左转"))
+        assertEquals(104, DimTurnMapper.resolveArrow("03E7", "向左前方行驶"))
+        assertEquals(105, DimTurnMapper.resolveArrow("03E7", "靠右行驶"))
+        assertEquals(106, DimTurnMapper.resolveArrow("03E7", "左后方"))
+        assertEquals(107, DimTurnMapper.resolveArrow("03E7", "右后方"))
+        assertEquals(108, DimTurnMapper.resolveArrow("03E7", "前方掉头"))
+        assertEquals(111, DimTurnMapper.resolveArrow("03E7", "进入环岛"))
+        assertEquals(112, DimTurnMapper.resolveArrow("03E7", "驶出环岛"))
+        assertEquals(115, DimTurnMapper.resolveArrow("03E7", "到达目的地"))
+        assertEquals(114, DimTurnMapper.resolveArrow("03E7", "到达收费站"))
+        assertEquals(116, DimTurnMapper.resolveArrow("03E7", "进入隧道"))
+        assertEquals(109, DimTurnMapper.resolveArrow("03E7", "进入无名道路"))
+        assertEquals(109, DimTurnMapper.resolveArrow("03E7", ""))
+        // 有效转向码优先于文字。
+        assertEquals(103, DimTurnMapper.resolveArrow("0003", "进入无名道路"))
+
+        val t = assertNotNull(
+            DimTurnMapper.fromJson(
+                """{"type":"update","navData":{"RoadName":"进入史丹利路","Distance":625,"NaviTurnMode":"03E7","ToDistance":83800,"RemainingTime":67,"AppName":"com.amap.hmapp"}}""",
+            ),
+        )
+        assertEquals(109, t.arrow)
+        assertEquals("03E7", t.rawNaviTurnMode)
+        val turn = assertNotNull(
+            DimTurnMapper.fromJson(
+                """{"type":"update","navData":{"RoadName":"向右转","Distance":260,"NaviTurnMode":"03E7","ToDistance":1223,"RemainingTime":4}}""",
+            ),
+        )
+        assertEquals(103, turn.arrow)
     }
 }

@@ -326,7 +326,8 @@ internal class HomeScreen(
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         panelHost.addView(wirelessPanel, panelParams)
-        panelHost.addView(wiredPanel, LinearLayout.LayoutParams(panelParams))
+        // 4.3 上没有 LinearLayout.LayoutParams 的拷贝构造（API 19 起才有），按宽高直接建一份。
+        panelHost.addView(wiredPanel, LinearLayout.LayoutParams(panelParams.width, panelParams.height))
         if (twoColumn) {
             column.addView(panelScroll(panelHost), weightParams(12f))
         } else {

@@ -1,12 +1,12 @@
 package io.github.gcbond.openhc.platform.media
 
 import android.media.AudioFormat
-import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Process
+import io.github.gcbond.openhc.platform.compat.PlatformCompat
 import java.io.Closeable
 import java.nio.ByteBuffer
 
@@ -187,7 +187,6 @@ class AudioPlayer(
     private val info = MediaCodec.BufferInfo()
     private var reportedDropped = 0L
     private var appliedVolume = 1f
-    private val timestamp = AudioTimestamp()
     private var latencyAt = 0L
 
     /** 送进解码器、解出来的帧数：差值就是还在解码器里的。 */
@@ -376,15 +375,16 @@ class AudioPlayer(
         val t = track ?: return
         if (!started) return
         val head = t.playbackHeadPosition.toLong() and UINT32
-        val stamped = playing && t.getTimestamp(timestamp)
+        // AudioTimestamp / getTimestamp 是安卓 4.4（API 19）起的接口，4.3 上拿不到（返回 null，记未知）。
+        val stamp = if (playing) PlatformCompat.timestamp(t) else null
         latency = AudioLatency.estimate(
             sampleRate = trackRate,
             queueFrames = queuedFramesAtTrackRate(),
             decoderFrames = decoderInFrames - decoderOutFrames,
             framesWritten = framesWritten,
             headPosition = head,
-            timestampFrame = if (stamped) timestamp.framePosition else null,
-            timestampNanos = if (stamped) timestamp.nanoTime else 0L,
+            timestampFrame = stamp?.first,
+            timestampNanos = stamp?.second ?: 0L,
             nowNanos = System.nanoTime(),
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) trackUnderruns = t.underrunCount

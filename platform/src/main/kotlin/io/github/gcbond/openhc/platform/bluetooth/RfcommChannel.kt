@@ -33,9 +33,8 @@ object RfcommChannel {
     fun innerPort(outer: Any): Int? = try {
         val inner = field(outer.javaClass, "mSocket")?.get(outer)
         if (inner == null) null else field(inner.javaClass, "mPort")?.getInt(inner)
-    } catch (e: ReflectiveOperationException) {
-        null
-    } catch (e: RuntimeException) {
+    } catch (e: Exception) {
+        // 反射失败（不用 ReflectiveOperationException，安卓 4.4 起才有）、
         // 被非公开接口限制拦下、字段类型不对等。
         null
     }

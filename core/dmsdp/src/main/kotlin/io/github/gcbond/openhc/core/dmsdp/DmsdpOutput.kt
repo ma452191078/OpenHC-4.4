@@ -281,6 +281,17 @@ sealed class DmsdpEvent : DmsdpOutput {
         override fun toString() = "NavigationMetadata(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
     }
 
+    /**
+     * 手机上报的导航焦点状态（HiCar dataType 503），[data] 是 JSON 正文，如
+     * `{"navFocus":"HICAR_STOP","navPackageName":"com.huawei.hmos.maps.app"}`。
+     * `HICAR_STOP` 表示手机端导航已结束，车机应撤掉仪表盘导航卡片。
+     */
+    class NavigationFocus(val module: Long, data: ByteArray) : DmsdpEvent() {
+        val data: ByteArray = data.copyOf()
+
+        override fun toString() = "NavigationFocus(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
+    }
+
     /** 手机发来的消息元数据弹窗（type 531，如通话/导航隐私授权）：需要车机画弹框后回 `MessageDataResp`。 */
     class MessageMetadata(val module: Long, data: ByteArray) : DmsdpEvent() {
         val data: ByteArray = data.copyOf()
