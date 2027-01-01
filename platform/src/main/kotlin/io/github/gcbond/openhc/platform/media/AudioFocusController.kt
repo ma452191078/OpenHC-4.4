@@ -150,7 +150,10 @@ class AudioFocusController(context: Context, private val listener: Listener) : C
         val androidGain = when (gain) {
             AudioFocusPolicy.Gain.GAIN -> AudioManager.AUDIOFOCUS_GAIN
             AudioFocusPolicy.Gain.TRANSIENT -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
-            AudioFocusPolicy.Gain.TRANSIENT_EXCLUSIVE -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+            // AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE 是 API 19 才定义的枚举值（4），API 18 的 AudioService 未处理它，低版本退回 TRANSIENT(2)。
+            AudioFocusPolicy.Gain.TRANSIENT_EXCLUSIVE ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                else AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
             AudioFocusPolicy.Gain.TRANSIENT_MAY_DUCK -> AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
         }
         val code = try {

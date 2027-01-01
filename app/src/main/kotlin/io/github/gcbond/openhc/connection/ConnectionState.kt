@@ -307,7 +307,8 @@ object ConnectionReducer {
             SessionEvent.DisplayPaused -> state.copy(displayPaused = true)
             SessionEvent.DisplayResumed -> state.copy(displayPaused = false)
             is SessionEvent.MetadataCapability, is SessionEvent.MediaMetadata, is SessionEvent.NavigationMetadata,
-            is SessionEvent.NavigationFocus, is SessionEvent.MessageMetadata -> state
+            is SessionEvent.NavigationFocus, is SessionEvent.MessageMetadata,
+            is SessionEvent.PeerDisconnectMarker, is SessionEvent.MetadataPortAnnounced, is SessionEvent.MetadataChannelState -> state
             is SessionEvent.Diagnostic -> state
             is SessionEvent.Ended -> stopping(state)
         }

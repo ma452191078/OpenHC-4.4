@@ -21,8 +21,6 @@
     <string name="settings_audio_preview_stream">已用 %1$d 号放了一段提示音。</string>
     <string name="settings_audio_preview_rejected">车机不认 %1$d 号，按「自动」放的。</string>
     <string name="settings_audio_preview_failed">试听失败：%1$s</string>
-    <string name="settings_audio_debug_title">调试开关（实验用）</string>
-    <string name="settings_audio_debug_hint">仅用于真机对比声音的编码、传输和分路，平时保持默认（PCM、TCP、多声道分流开）。</string>
     <string name="settings_audio_codec">音频编码</string>
     <string name="settings_audio_codec_hint">默认 PCM，占带宽多（下行约 1.5 Mbps）；热点不稳、画面断连时改 AAC（约 0.25 Mbps）。注意这台车机解不了部分手机的 AAC（改后全程静音就切回 PCM）。下次连接生效。</string>
     <string name="settings_audio_codec_pcm">PCM（不压缩，默认：延迟更低；不出声时自动改用 AAC 并记录）</string>
@@ -33,11 +31,4 @@
     <string name="settings_audio_fallback_item">%1$s（编号 %2$s）：%3$s，%4$s 记下</string>
     <string name="settings_audio_fallback_unnamed">没报名字的手机</string>
     <string name="settings_audio_fallback_reset">恢复 PCM</string>
-    <string name="settings_audio_multi_bus">多声道分流（默认开）</string>
-    <string name="settings_audio_multi_bus_hint">向手机声明多音频总线：导航播报走车机导航声道，音乐走媒体声道。关闭则全部混在一起、都走媒体音量。</string>
-    <string name="settings_audio_transport">传输方式</string>
-    <string name="settings_audio_transport_tcp">TCP（默认）</string>
-    <string name="settings_audio_low_latency">低延迟输出（默认开）</string>
-    <string name="settings_audio_low_latency_hint">安卓 8.0 起使用低延迟输出路径；关闭则走普通媒体输出。更低版本无此功能。</string>
-    <string name="settings_audio_transport_udp">UDP（仅观察手机反应：手机侧建不起发送端，车机也不收 UDP 包）</string>
 </resources>

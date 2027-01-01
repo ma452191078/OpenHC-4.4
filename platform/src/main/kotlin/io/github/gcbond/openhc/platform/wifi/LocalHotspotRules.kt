@@ -32,7 +32,7 @@ sealed class HotspotEffect {
         override fun toString() = "Request"
     }
 
-    /** 关掉手里的热点。 */
+    /** 请调用方关掉手里的热点；只有确认本应用真正关掉后才调 [HotspotRequestMachine.onHotspotClosed] 记关闭间隔。 */
     object Release : HotspotEffect() {
         override fun toString() = "Release"
     }
@@ -55,7 +55,8 @@ sealed class HotspotEffect {
  *
  * 几条规则（「为什么」写在各处）：
  * - **两次申请之间至少隔 [minGapMillis]**：刚关掉热点就重新申请，实测系统会一直不回话、半分钟后才报失败；
- *   隔约 3 秒再申请正常。热点被系统收回、申请失败之后同样按这个间隔。
+ *   隔约 3 秒再申请正常。**只有本应用真正关掉自己开的热点（[onReleaseResult] 回执 `closedByApp = true`）才起算间隔**：
+ *   车主预开的热点只借不关、外部/系统收回热点、申请失败都不刷新「上次关闭时间」，不白等 3.5 秒。
  * - **主人走了，申请还没回话**：不能撤回（没有公开接口），留着；回话说开好了就立刻关掉，期间来了新主人就直接交给它。
  * - **热点被关不等手机离开**：关热点、热点被系统收回都只看系统回调，不依赖「手机已离开热点」之类的通知，
  *   关完马上回到空闲，下一次连接照常申请。
@@ -101,7 +102,12 @@ class HotspotRequestMachine(
     private var requestedAt = 0L
     private var answerDeadline = 0L
     private var answerOverdue = false
+
+    /** 「上次关闭时间」（lastOff）：只在本应用真正关 AP 成功时写入，见 [onReleaseResult]。 */
     private var lastReleasedAt: Long? = null
+
+    /** 上次本应用真实关掉热点的时刻（单调时钟毫秒）；从未由本应用关掉过为 null。 */
+    val lastOffAtMillis: Long? get() = lastReleasedAt
 
     /** 正留着热点（[hold] 之后、[unhold] 之前）。 */
     var held: Boolean = false
@@ -148,8 +154,34 @@ class HotspotRequestMachine(
         }
     }
 
-    /** 连接 [id] 不要热点了（会话结束）。不是现在的主人就什么都不做；正留着热点时不关。 */
-    fun stop(id: Int, now: Long): List<HotspotEffect> {
+    /**
+     * 旧主人 [previousOwner] 已经 stop（还在等 drain 收尾）、新连接 [id] 来要热点：
+     * 只换主人，不把还开着（或正在申请）的热点关掉重开，避免误关新会话要用的热点并触发 [minGapMillis] 冷却。
+     * [previousOwner] 不是当前主人时返回 null，调用方按普通 [start] 处理。
+     */
+    fun takeOver(id: Int, previousOwner: Int, now: Long): List<HotspotEffect>? {
+        if (owner != previousOwner || id == previousOwner) return null
+        owner = id
+        return when (phase) {
+            Phase.ACTIVE -> listOf(HotspotEffect.Started(id))
+            Phase.REQUESTED -> {
+                answerDeadline = now + answerTimeoutMillis
+                answerOverdue = false
+                listOf(HotspotEffect.WakeAt(answerDeadline))
+            }
+            Phase.GAP -> listOf(HotspotEffect.Deferred(id, (gapEndsAt - now).coerceAtLeast(0)), HotspotEffect.WakeAt(gapEndsAt))
+            Phase.IDLE -> {
+                owner = null
+                begin(id, now)
+            }
+        }
+    }
+
+    /**
+     * 连接 [id] 不要热点了（会话结束）。不是现在的主人就什么都不做；正留着热点时不关。
+     * [allowClose] 为 false 时只交出主人名额、绝不关掉热点（用于代次已过期的延迟收尾任务，把热点留给新会话）。
+     */
+    fun stop(id: Int, now: Long, allowClose: Boolean = true): List<HotspotEffect> {
         if (owner != id) return emptyList()
         owner = null
         return when (phase) {
@@ -159,7 +191,7 @@ class HotspotRequestMachine(
             }
             // 撤不回：等系统回话，开好了就关掉（留着时不关），失败就算了。
             Phase.REQUESTED -> emptyList()
-            Phase.ACTIVE -> if (held) emptyList() else release(now)
+            Phase.ACTIVE -> if (held || !allowClose) emptyList() else release()
             Phase.IDLE -> emptyList()
         }
     }
@@ -183,7 +215,7 @@ class HotspotRequestMachine(
         held = false
         if (owner != null) return emptyList()
         return when (phase) {
-            Phase.ACTIVE -> release(now)
+            Phase.ACTIVE -> release()
             Phase.GAP -> {
                 phase = Phase.IDLE
                 emptyList()
@@ -221,7 +253,7 @@ class HotspotRequestMachine(
         val current = owner
         if (current == null) {
             // 没有主人（走了、或这是一次早就作废的申请才回话）：留着热点时开着等下一次连接，否则关掉。
-            if (!held) return release(now)
+            if (!held) return release()
             phase = Phase.ACTIVE
             return emptyList()
         }
@@ -233,22 +265,30 @@ class HotspotRequestMachine(
     /** 系统回话：没开成。 */
     fun onFailed(now: Long): List<HotspotEffect> {
         if (phase != Phase.REQUESTED) return emptyList()
-        return giveUp(now)
+        return giveUp()
     }
 
     /** 申请的调用本身被系统拒绝（同步抛出的异常）。 */
     fun onRequestRejected(now: Long): List<HotspotEffect> = onFailed(now)
 
-    /** 系统收回了热点（或者在开好之前就停了）。 */
+    /**
+     * 关热点动作（[HotspotEffect.Release]）执行完后的结果回填。
+     * 只有本应用真正执行关 AP 成功（[closedByApp] 为 true）才写入 [lastOffAtMillis]；
+     * 车主预开的热点只借不关、关闭调用被拒或失败、热点已不存在时都保持原值，绝不触发 3.5 秒冷却。
+     */
+    fun onReleaseResult(closedAtMillis: Long, closedByApp: Boolean) {
+        if (closedByApp) lastReleasedAt = closedAtMillis
+    }
+
+    /** 系统收回了热点（外部行为，不是本应用关的 AP，不写 lastOff；开好之前就停的按申请失败处理）。 */
     fun onStopped(now: Long): List<HotspotEffect> = when (phase) {
         Phase.ACTIVE -> {
             phase = Phase.IDLE
-            lastReleasedAt = now
             val current = owner
             owner = null
             if (current != null) listOf(HotspotEffect.Lost(current)) else emptyList()
         }
-        Phase.REQUESTED -> giveUp(now)
+        Phase.REQUESTED -> giveUp()
         else -> emptyList()
     }
 
@@ -271,18 +311,18 @@ class HotspotRequestMachine(
         return listOf(HotspotEffect.Request, HotspotEffect.WakeAt(answerDeadline))
     }
 
-    private fun giveUp(now: Long): List<HotspotEffect> {
+    private fun giveUp(): List<HotspotEffect> {
+        // 申请失败并没有由本应用关掉热点：不写 lastOff，免得下一次申请白白等 3.5 秒。
         phase = Phase.IDLE
-        // 失败之后系统可能还在收拾，下次申请同样隔开。
-        lastReleasedAt = now
         val current = owner
         owner = null
         return if (current != null) listOf(HotspotEffect.Failed(current, HotspotFailure.SYSTEM)) else emptyList()
     }
 
-    private fun release(now: Long): List<HotspotEffect> {
+    private fun release(): List<HotspotEffect> {
+        // 这里只发出关热点指令；lastOff 必须等 [onReleaseResult] 确认本应用真的关掉了才写，
+        // 否则车主预开的热点「不关」也会把上次关闭时间刷新掉（HKE84R 冷却时间戳污染）。
         phase = Phase.IDLE
-        lastReleasedAt = now
         return listOf(HotspotEffect.Release)
     }
 
@@ -308,12 +348,62 @@ enum class HotspotMacSource(val label: String) {
     PLACEHOLDER("读不到真实地址，用占位值"),
 }
 
-/** 热点的频率（协商和连接串里报给手机）取自哪里。只有 [CONFIGURED] 不是推测。 */
+/** 热点的频率（协商和连接串里报给手机）取自哪里。[verified] 为 false 的是推测值，其余为实际读到的信道/频率。 */
 enum class HotspotFrequencySource(val label: String, val verified: Boolean) {
     REPORTED("系统回报的热点实际频率", true),
     CONFIGURED("系统的热点配置里写明了信道", true),
     ASSUMED_BAND("推测：系统只说了频段、没说信道，按这个频段的常用信道", false),
     ASSUMED_DEFAULT("推测：读不到频段和信道，按 2.4 GHz 第 6 信道（本地热点默认开在 2.4 GHz）", false),
+
+    /** 系统属性（SystemProperties.get）里读到的热点信道/频率（API 19 等读不到配置信道的 ROM 兜底）。 */
+    SYSTEM_PROPERTY("系统属性里的热点信道", true),
+
+    /** /sys 无线驱动节点里只读到的热点信道/频率。 */
+    DRIVER_NODE("无线驱动节点的热点信道", true),
+}
+
+/** 一次实际读到的热点频率及其来源细节（detail 记录具体来自哪个字段、属性键或节点路径，便于按固件排查）。 */
+class HotspotChannelReading(
+    val frequencyMhz: Int,
+    val source: HotspotFrequencySource,
+    val detail: String,
+) {
+    override fun toString() = "$frequencyMhz MHz（${source.label}：$detail）"
+}
+
+/**
+ * 热点「谁还有权关」的代次门控（纯逻辑，不依赖安卓类）：
+ * 每次 [io.github.gcbond.openhc.platform.wifi.LocalHotspotOwner.create] 新句柄或 keepWarm 接管预热都推进代次；
+ * 任何延迟关热点任务（coolDown、stop 后的 drain 收尾、「无线停了」收尾）执行前必须拿自己绑定的代次来问 [skipReason]。
+ * 返回非 null 时只能记日志跳过（no-op），绝不关闭新会话刚开好的热点。
+ */
+class HotspotCloseGate {
+    private var generation: Long = 0L
+
+    @Synchronized
+    fun current(): Long = generation
+
+    /** 新句柄 / 新会话预热接管：代次单调 +1，此前排队的所有关热点任务立即过期。 */
+    @Synchronized
+    fun nextGeneration(): Long {
+        generation += 1L
+        return generation
+    }
+
+    /**
+     * 到点的关热点任务能否执行：返回 null 表示可以执行；否则返回跳过原因（直接写日志）。
+     * [boundGeneration] 是任务发起时绑定的代次；[hasActiveOwner] 表示当前是否已有连接句柄占用/等待热点。
+     */
+    @Synchronized
+    fun skipReason(boundGeneration: Long, hasActiveOwner: Boolean): String? = when {
+        !LocalHotspotRules.isCloseGenerationCurrent(boundGeneration, generation) ->
+            "忽略过期会话的热点关闭任务（任务代次 $boundGeneration，当前代次 $generation）"
+        hasActiveOwner -> "忽略热点关闭任务：已有连接在使用热点（代次 $generation）"
+        else -> null
+    }
+
+    fun canClose(boundGeneration: Long, hasActiveOwner: Boolean): Boolean =
+        skipReason(boundGeneration, hasActiveOwner) == null
 }
 
 /** 系统热点配置里能读到的频段和信道（信道 0 表示没指定、由系统自己挑）。 */
@@ -338,6 +428,32 @@ enum class HotspotSecurity(val label: String) {
 
 /** 本地热点的纯逻辑。 */
 object LocalHotspotRules {
+    // ---------------- 热点系统状态与配置解析 ----------------
+
+    /**
+     * getWifiApState 的取值。AOSP 与部分 ROM 编号不同，两套都认：
+     * AOSP：10 正在关 / 11 关着 / 12 正在开 / 13 开着 / 14 失败；
+     * 部分老 ROM：1 关着 / 2 正在开 / 3 开着 / 4 失败。
+     *
+     * 注意 14 是明确的 WIFI_AP_STATE_FAILED 而非过渡态：车机开热点失败后状态停在 14，
+     * 若误当「正在开」等 2.5 秒后按「已开」复用，会把一个没起来的热点发给手机，卡在等待手机连入。
+     */
+    private val AP_ENABLED_STATES = setOf(3, 13)
+    private val AP_TRANSITION_STATES = setOf(2, 12)
+    private val AP_FAILED_STATES = setOf(4, 14)
+
+    /** AOSP 10 正在关、11 关着与自定义 1 关着都属关闭；系统明确说关时不许再按网卡地址猜「已开」。 */
+    private val AP_DISABLED_STATES = setOf(1, 10, 11)
+
+    fun isApEnabledState(state: Int?): Boolean = state != null && state in AP_ENABLED_STATES
+    fun isApTransitionState(state: Int?): Boolean = state != null && state in AP_TRANSITION_STATES
+    fun isApFailedState(state: Int?): Boolean = state != null && state in AP_FAILED_STATES
+    fun isApDisabledState(state: Int?): Boolean = state != null && state in AP_DISABLED_STATES
+
+    /** WifiConfiguration 里 SSID 和口令带一对引号（wpa_supplicant 存法），成对才剥掉；不带引号或单引号原样返回。 */
+    fun unquoted(text: String?): String? =
+        if (text != null && text.length >= 2 && text.startsWith("\"") && text.endsWith("\"")) text.substring(1, text.length - 1) else text
+
     /** 推测用的 2.4 GHz 频率：第 6 信道。 */
     const val DEFAULT_2G_MHZ = 2437
 
@@ -423,19 +539,17 @@ object LocalHotspotRules {
     }
 
     /**
-     * 报给手机的频率。普通应用读不到本地热点实际开在哪个信道（只有系统接口给得出），所以多数时候是推测：
-     * - 系统配置里写明了信道（少见，一般是 0 = 由系统自己挑）：用它；
+     * 报给手机的频率。拿不到实际信道时才推测（普通应用公开接口读不到，由 LocalHotspotOwner 先尽量只读探测）：
+     * - 系统配置里写明了有效信道（即使频段字段缺失也能按信道号判 2.4 / 5 GHz；频段与信道明显冲突时以频段为准）：用它；
      * - 只知道频段：2.4 GHz 报第 6 信道、5 GHz 报第 149 信道；
      * - 什么都不知道：按 2.4 GHz 第 6 信道（本地热点默认开在 2.4 GHz）。
      * 系统回报了实际频率（安卓 13 起的热点信息回调，[reportedMhz]，2.4 / 5 GHz 才算）就用它，不再推测。
-     *
-     * 推测的频段对、信道不对时手机能不能照样连上，没有实测对照；频段报错了手机多半找不到网。
      */
     fun estimateFrequency(hint: HotspotBandHint?, reportedMhz: Int = 0): Pair<Int, HotspotFrequencySource> {
         if (isWifiChannelFrequency(reportedMhz)) return reportedMhz to HotspotFrequencySource.REPORTED
         val band = hint?.band
-        if (hint != null && band != null && hint.channel > 0) {
-            val mhz = frequencyOf(hint.channel, band)
+        if (hint != null && hint.channel > 0) {
+            val mhz = if (band != null) frequencyOf(hint.channel, band) else channelFrequency(hint.channel)?.first
             if (mhz != null) return mhz to HotspotFrequencySource.CONFIGURED
         }
         return when (band) {
@@ -443,6 +557,151 @@ object LocalHotspotRules {
             WifiBand.GHZ_2 -> DEFAULT_2G_MHZ to HotspotFrequencySource.ASSUMED_BAND
             null -> DEFAULT_2G_MHZ to HotspotFrequencySource.ASSUMED_DEFAULT
         }
+    }
+
+    // ---------------- 代次保护与 lastOff 规则 ----------------
+
+    /** 延迟关热点任务绑定的代次是否仍是当前最新代次（不相等说明已有新会话接管，任务必须作废）。 */
+    fun isCloseGenerationCurrent(boundGeneration: Long, currentGeneration: Long): Boolean =
+        boundGeneration == currentGeneration
+
+    /**
+     * 「上次关闭时间」（lastOff）更新规则：只有本应用真正对自己拥有的热点执行关 AP 成功才写入 [closedAtMillis]；
+     * 车主预开的热点（[ownedByApp] 为 false）、没关成功的、外部关闭的一律保留 [previousLastOff]。
+     */
+    fun nextLastOffAt(previousLastOff: Long?, closedAtMillis: Long, ownedByApp: Boolean, closedByApp: Boolean): Long? =
+        if (ownedByApp && closedByApp) closedAtMillis else previousLastOff
+
+    /**
+     * 关热点前判断热点是否还在运行（决定是否真的发关 AP 动作、会不会写 lastOff）：
+     * 系统明确报已关/正在关/失败（如已被外部关掉）返回 false，不重复关也不写 lastOff；
+     * 明确开着返回 true；过渡态或状态未知时看 isWifiApEnabled；两者都读不到时按机器内已持有热点处理，避免漏关。
+     */
+    fun isHotspotRunningForClose(apState: Int?, wifiApEnabledFlag: Boolean?): Boolean = when {
+        isApDisabledState(apState) || isApFailedState(apState) -> false
+        isApEnabledState(apState) -> true
+        wifiApEnabledFlag != null -> wifiApEnabledFlag
+        else -> true
+    }
+
+    // ---------------- 热点信道 / 频率只读探测解析 ----------------
+
+    /** 手机加入 WiFi 超时时的排查提示（platform 日志用；超时文案在 core/session，不在此修改）。 */
+    const val JOIN_WIFI_TIMEOUT_HINT: String =
+        "若热点信道为推测值或手机连着外部 WLAN，请确认手机是否弹出『是否切换 WLAN』确认框并点允许"
+
+    /** 2.4G / 5G 常见可能记录热点信道的系统属性键候选（逐个只读尝试，读到非法值忽略，不盲信单一属性）。 */
+    val HOTSPOT_CHANNEL_PROPERTY_KEYS: List<String> = listOf(
+        "persist.sys.ap_channel",
+        "wifi.ap.channel",
+        "persist.sys.hotspot.channel",
+        "persist.sys.softap.channel",
+        "wifi.softap.channel",
+        "persist.wifi.ap.channel",
+        "persist.sys.wifi.channel",
+        "persist.sys.ap_frequency",
+        "wifi.ap.frequency",
+        "persist.sys.ap_freq",
+    )
+
+    /** 信道号换算标准中心频率与频段：1..13 → 2407+5*ch，14 → 2484，5 GHz 32..177 → 5000+5*ch；非法信道返回 null。 */
+    fun channelFrequency(channel: Int): Pair<Int, WifiBand>? = when (channel) {
+        in 1..13 -> (2407 + 5 * channel) to WifiBand.GHZ_2
+        14 -> 2484 to WifiBand.GHZ_2
+        in 32..177 -> {
+            val mhz = 5000 + 5 * channel
+            if (isWifiChannelFrequency(mhz)) mhz to WifiBand.GHZ_5 else null
+        }
+        else -> null
+    }
+
+    fun bandOfChannel(channel: Int): WifiBand? = channelFrequency(channel)?.second
+
+    /**
+     * 从反射读到的 WifiConfiguration 隐藏 int 字段里挑真实信道/频率（字段值缺失或非法就跳过该项）：
+     * 先看 apChannel（配 apBand；apBand 缺失按信道号推频段），再看频率字段 apFrequency（MHz），最后看 channel 字段（信道号）。
+     * 读不到返回 null，由调用方继续尝试属性、驱动节点，绝不在这里瞎猜成信道 6。
+     */
+    fun frequencyFromConfigFields(apBand: Int?, apChannel: Int?, apFrequency: Int?, channel: Int?): HotspotChannelReading? {
+        if (apChannel != null && apChannel > 0) {
+            val byBand = when (apBand) {
+                LEGACY_BAND_2G -> frequencyOf(apChannel, WifiBand.GHZ_2)
+                LEGACY_BAND_5G -> frequencyOf(apChannel, WifiBand.GHZ_5)
+                else -> null
+            }
+            val mhz = byBand ?: if (apBand == null || apBand == -1) channelFrequency(apChannel)?.first else null
+            if (mhz != null) return HotspotChannelReading(mhz, HotspotFrequencySource.CONFIGURED, "apChannel=$apChannel, apBand=${apBand ?: "无"}")
+        }
+        if (apFrequency != null && isWifiChannelFrequency(apFrequency)) {
+            return HotspotChannelReading(apFrequency, HotspotFrequencySource.CONFIGURED, "apFrequency=$apFrequency")
+        }
+        if (channel != null) {
+            val cf = channelFrequency(channel)
+            if (cf != null) return HotspotChannelReading(cf.first, HotspotFrequencySource.CONFIGURED, "channel=$channel（信道 $channel）")
+        }
+        return null
+    }
+
+    /**
+     * 系统属性值解析：允许纯数字或 `channel=6` 形式；4 位及以上且是合法 WiFi 中心频率的按频率（MHz）用，
+     * 否则按信道号换算（1..14 → 2.4G，32..177 → 5G）。空串、auto、0、负数、不合法频率/信道一律返回 null。
+     */
+    fun frequencyFromProperty(key: String, rawValue: String?): HotspotChannelReading? {
+        val text = rawValue?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = PROP_INT_VALUE.matchEntire(text) ?: return null
+        val value = match.groupValues[1].toIntOrNull() ?: return null
+        if (isWifiChannelFrequency(value)) {
+            return HotspotChannelReading(value, HotspotFrequencySource.SYSTEM_PROPERTY, "$key=$value MHz")
+        }
+        val cf = channelFrequency(value) ?: return null
+        return HotspotChannelReading(cf.first, HotspotFrequencySource.SYSTEM_PROPERTY, "$key=$value（信道 $value）")
+    }
+
+    /** 解析 sysfs / `iw` 文本片段里的信道号（如 `"channel 6"`、`"Channel: 11 (2462 MHz)"`、`"channel=149"`、裸 `"6"`）；非法返回 null。 */
+    fun parseChannelFromSysfs(text: String?): Int? {
+        if (text.isNullOrBlank()) return null
+        val tagged = SYSFS_CHANNEL_TAG.find(text)?.groupValues?.get(1)?.toIntOrNull()
+        val candidate = tagged ?: text.trim().toIntOrNull() ?: return null
+        return if (channelFrequency(candidate) != null) candidate else null
+    }
+
+    /** 解析文本片段里的 WiFi 中心频率（如 `"channel 6 (2437 MHz)"`、`"freq: 5180"`、`"2437"`）；只认 2.4/5 GHz 合法信道频率。 */
+    fun parseFrequencyFromText(text: String?): Int? {
+        if (text.isNullOrEmpty()) return null
+        for (match in FOUR_DIGIT_NUMBER.findAll(text)) {
+            val value = match.value.toIntOrNull() ?: continue
+            if (isWifiChannelFrequency(value)) return value
+        }
+        return null
+    }
+
+    /**
+     * 解析 /sys 驱动节点文本：优先明确的信道号（`channel 11`），其次文本里出现的合法频率（`2437 MHz`），最后裸数字。
+     * 换算成标准频率并标记来源 [HotspotFrequencySource.DRIVER_NODE]；解析不出返回 null。
+     */
+    fun frequencyFromDriverText(path: String, text: String?): HotspotChannelReading? {
+        if (text.isNullOrBlank()) return null
+        val channel = parseChannelFromSysfs(text)
+        if (channel != null) {
+            val cf = channelFrequency(channel) ?: return null
+            return HotspotChannelReading(cf.first, HotspotFrequencySource.DRIVER_NODE, "$path（信道 $channel）")
+        }
+        val mhz = parseFrequencyFromText(text) ?: return null
+        return HotspotChannelReading(mhz, HotspotFrequencySource.DRIVER_NODE, "$path（频率 $mhz MHz）")
+    }
+
+    /** /sys 下候选信道节点路径：热点实际网卡名的节点排最前，最多 3 个小节点做只读尝试（避免逐个探测拖慢开热点）。 */
+    fun driverChannelPaths(interfaceName: String?): List<String> {
+        val safeName = interfaceName?.takeIf { it.isNotBlank() && it.all { c -> c.isLetterOrDigit() || c == '_' || c == '-' } }
+        val candidates = ArrayList<String>()
+        if (safeName != null) {
+            candidates += "/sys/class/net/$safeName/channel"
+            candidates += "/sys/class/net/$safeName/device/channel"
+        }
+        candidates += "/sys/class/net/wlan0/channel"
+        candidates += "/sys/class/net/ap0/channel"
+        return candidates.distinct().take(3)
     }
 
     /** 2.4 GHz 或 5 GHz 的信道中心频率（连接串只认这两个频段）。 */
@@ -543,4 +802,7 @@ object LocalHotspotRules {
     private val CHANNELS_ENTRY = Regex("""Channels\s*=\s*\{\s*(\d+)\s*=\s*(\d+)""")
     private val BAND_FIELD = Regex("""\bBand\s*=\s*(\d+)""")
     private val CHANNEL_FIELD = Regex("""\bChannel\s*=\s*(\d+)""")
+    private val PROP_INT_VALUE = Regex("""\s*(?:[a-zA-Z_]+\s*=\s*)?(-?\d{1,5})\s*""")
+    private val SYSFS_CHANNEL_TAG = Regex("""(?:channel|chan)\s*[:=]?\s*(\d{1,3})(?!\d)""", RegexOption.IGNORE_CASE)
+    private val FOUR_DIGIT_NUMBER = Regex("""\d{4}""")
 }

@@ -12,6 +12,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Choreographer
 import android.view.Surface
+import androidx.annotation.RequiresApi
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
@@ -141,10 +142,10 @@ class VideoDecoder @JvmOverloads constructor(
         val decodeWithoutSurface: Boolean = true,
         /** 是否加厂商私有的低延迟键（见 [VendorLowLatency]）。 */
         val vendorLowLatency: Boolean = true,
-        /** 统计间隔（毫秒）。 */
+        /** 统计间隔（毫秒）：[Listener.onStats] 仍按这个间隔回调，不受日志降频影响。 */
         val statsIntervalMs: Long = 1000,
-        /** 每多少个统计间隔往日志里打一行统计，0 不打。 */
-        val statsLogEvery: Int = 5,
+        /** 周期统计日志开关：>0 开启（统一按 30 秒 [STATS_LOG_INTERVAL_MS] 降频打，不再按条数计），0 不打。 */
+        val statsLogEvery: Int = 30,
         /**
          * 卡死判断（毫秒）：送进去的帧这么久不出帧，或者有帧要送、解码器这么久一个输入缓冲都不给。
          * 帧不会因为等输入缓冲被丢，关键帧（包括刚建好解码器后的第一帧）最多等这么久。
@@ -271,7 +272,9 @@ class VideoDecoder @JvmOverloads constructor(
 
     private var notifiedWidth = 0
     private var notifiedHeight = 0
-    private var ticksSinceLog = 0
+
+    /** 上一次往日志打周期统计的时刻（elapsedRealtime），用于 30 秒降频门控。 */
+    private var lastStatsLogAtMs = now()
 
     /** [presenter] 手里的输出序号属于哪个解码器。 */
     private var outputCodec: MediaCodec? = null
@@ -322,7 +325,9 @@ class VideoDecoder @JvmOverloads constructor(
     // 回调对象改成懒加载：CodecCallback 的超类 MediaCodec.Callback 是 21+ 的、OnFrameRenderedListener 是
     // 23+ 的，字段初始化时构造会在 4.4 上一建解码器对象就 NoClassDefFoundError。
     private val asyncMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-    private val codecCallback: CodecCallback by lazy { CodecCallback() }
+    private val codecCallback: CodecCallback by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) CodecCallback() else error("CodecCallback requires API 23")
+    }
     private val renderListener: MediaCodec.OnFrameRenderedListener by lazy {
         MediaCodec.OnFrameRenderedListener { c, _, _ ->
             if (c === codec && !outputOnPlaceholder) stats.onRendered()
@@ -978,8 +983,9 @@ class VideoDecoder @JvmOverloads constructor(
         format.setByteBuffer("csd-1", ByteBuffer.wrap(csd1))
         if (tier <= TIER_INPUT_SIZE) format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, inputSize)
         if (tier <= TIER_STANDARD) {
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0) // 0 = 实时
-            if (hintFps > 0) format.setInteger(MediaFormat.KEY_OPERATING_RATE, hintFps)
+            // "priority" / "operating-rate" 与 MediaFormat.KEY_PRIORITY / KEY_OPERATING_RATE 同值（字符串常量在编译期内联，避免 InlinedApi 告警）。
+            format.setInteger("priority", 0) // 0 = 实时；不支持该键的旧系统忽略未知 key
+            if (hintFps > 0) format.setInteger("operating-rate", hintFps)
             // 不支持低延迟模式的解码器碰上这个键可能直接配置失败，所以只给声明支持的。
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && candidate?.lowLatency == true) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -1238,19 +1244,10 @@ class VideoDecoder @JvmOverloads constructor(
         }
     }
 
-    /** 输入缓冲按至少多 1/4 的余量翻倍，上限 [MAX_INPUT_SIZE]。 */
-    private fun grownInputSize(length: Int): Int {
-        var size = maxOf(maxInputSize, MIN_INPUT_SIZE)
-        while (size < length + length / 4 && size < MAX_INPUT_SIZE) size *= 2
-        return size.coerceAtMost(MAX_INPUT_SIZE)
-    }
+    /** 输入缓冲尺寸与换解码器判定统一交给 [VideoSizingPolicy]（纯逻辑，独立单测覆盖）。 */
+    private fun grownInputSize(length: Int): Int = VideoSizingPolicy.grownInputSize(maxInputSize, MIN_INPUT_SIZE, MAX_INPUT_SIZE, length)
 
-    private fun needsNewDecoder(old: H264Sps, new: H264Sps): Boolean =
-        old.width != new.width || old.height != new.height ||
-            old.codedWidth != new.codedWidth || old.codedHeight != new.codedHeight ||
-            old.profileIdc != new.profileIdc || old.chromaFormatIdc != new.chromaFormatIdc ||
-            old.bitDepthLuma != new.bitDepthLuma || old.bitDepthChroma != new.bitDepthChroma ||
-            old.frameMbsOnly != new.frameMbsOnly || old.maxNumRefFrames != new.maxNumRefFrames
+    private fun needsNewDecoder(old: H264Sps, new: H264Sps): Boolean = VideoSizingPolicy.needsNewDecoder(old, new)
 
     // ---------------------------------------------------------------- 同步泵（4.4 fork，20-）
 
@@ -1326,6 +1323,7 @@ class VideoDecoder @JvmOverloads constructor(
 
     // ---------------------------------------------------------------- 解码线程
 
+    @RequiresApi(Build.VERSION_CODES.M) // 仅在 asyncMode（SDK_INT >= 23）下经 lazy 构造并注册，4.4 走同步泵
     private inner class CodecCallback : MediaCodec.Callback() {
         override fun onInputBufferAvailable(c: MediaCodec, index: Int) {
             lock.withLock {
@@ -1442,8 +1440,8 @@ class VideoDecoder @JvmOverloads constructor(
             now, notifiedWidth, notifiedHeight, codecName, waitingForSync, waitingForInput, framePacing, vsyncGrid.periodNs,
         )
         lastStats = snapshot
-        if (options.statsLogEvery > 0 && ++ticksSinceLog >= options.statsLogEvery) {
-            ticksSinceLog = 0
+        if (options.statsLogEvery > 0 && now - lastStatsLogAtMs >= STATS_LOG_INTERVAL_MS) {
+            lastStatsLogAtMs = now
             Log.i(TAG, snapshot.toString())
         }
         try {
@@ -1479,6 +1477,9 @@ class VideoDecoder @JvmOverloads constructor(
 
     private companion object {
         const val TAG = "OpenHC-Video"
+
+        /** 周期统计日志降频间隔（30 秒）：替代原先每 5 秒一条，避免 30 分钟投屏把早期握手日志挤出 logcat。 */
+        const val STATS_LOG_INTERVAL_MS = 30_000L
 
         const val TIER_FULL = 0
         const val TIER_STANDARD = 1

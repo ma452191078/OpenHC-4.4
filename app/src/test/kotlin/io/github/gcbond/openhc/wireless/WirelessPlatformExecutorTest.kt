@@ -281,4 +281,110 @@ class WirelessPlatformExecutorTest {
         h.endpoints.last().events.onListening(9)
         assertTrue(h.results.lines.isEmpty())
     }
+
+    // ---------------- ISS-10：主动控制候选串行与实例代次隔离 ----------------
+
+    private class DialProbeEndpoint(
+        val channel: Int?,
+        val sdpFallback: Boolean,
+        val events: RfcommClient.Events,
+        private val timeline: MutableList<String>,
+    ) : RfcommEndpoint {
+        val calls = ArrayList<String>()
+
+        override fun start() {
+            calls += "start"
+            timeline += "start:$channel"
+        }
+
+        override fun write(bytes: ByteArray) {
+            calls += "write"
+        }
+
+        override fun closeListener() {
+            calls += "closeListener"
+        }
+
+        override fun closeConnection() {
+            calls += "closeConnection"
+            timeline += "close:$channel"
+        }
+    }
+
+    private class FallbackDialHarness {
+        val dials = ArrayList<DialProbeEndpoint>()
+        val timeline = ArrayList<String>()
+        val results = Results()
+        val logs = ArrayList<String>()
+        val executor = WirelessPlatformExecutor(
+            openRfcomm = { name, uuid, events -> FakeEndpoint(name, uuid, events) },
+            dialRfcomm = { _, _, _, _ -> throw AssertionError("注入 dialRfcommWithFallback 时不应调用 4 参工厂") },
+            startHotspot = { events -> FakeHotspot(events) },
+            results = results,
+            onEvent = { },
+            log = { logs += it },
+            dialRfcommWithFallback = { _, _, channel, sdpFallback, events ->
+                DialProbeEndpoint(channel, sdpFallback, events, timeline).also { dials += it }
+            },
+        )
+    }
+
+    @Test
+    fun newControlCandidateClosesOldControlDialBeforeStartAndDropsItsLateCallbacks() {
+        val h = FallbackDialHarness()
+        h.executor.execute(WirelessAction.ConnectRfcomm(101, WirelessChannel.BLUETOOTH_CONTROL, "02:66:77:88:99:AA", controlUuid, 7, sdpFallback = false))
+        h.executor.execute(WirelessAction.ConnectRfcomm(102, WirelessChannel.BLUETOOTH_CONTROL, "02:66:77:88:99:AA", controlUuid, 8, sdpFallback = false))
+        // 切到候选 2 时，候选 1 的 closeConnection 严格发生在候选 2 的 start 之前。
+        assertEquals(listOf("start:7", "close:7", "start:8"), h.timeline.toList())
+        assertEquals(listOf("start", "closeConnection"), h.dials[0].calls)
+
+        // 认证子通道不受候选切换影响；sdpFallback 字段原样传给带 fallback 的工厂。
+        h.executor.execute(WirelessAction.ConnectRfcomm(103, WirelessChannel.BLUETOOTH_AUTH, "02:66:77:88:99:AA", authUuid, 9))
+        assertEquals(listOf(false, false, true), h.dials.map { it.sdpFallback })
+        assertEquals(listOf("start"), h.dials[2].calls, "认证子通道不能因为控制候选切换被关")
+
+        val old = h.dials[0]
+        h.results.lines.clear()
+        h.logs.clear()
+        old.events.onConnected()
+        old.events.onData("旧候选迟到数据".toByteArray(Charsets.UTF_8))
+        old.events.onClosed()
+        old.events.onConnectFailed("旧候选迟到失败")
+        old.events.onConnectionError("旧候选迟到读写错")
+        old.events.onNote("旧候选迟到说明")
+        assertTrue(h.results.lines.isEmpty(), "旧控制实例回调必须全部忽略：${h.results.lines}")
+        assertEquals(emptyList(), h.logs.filter { "迟到" in it }, "被忽略的迟到回调也不写误导性日志")
+
+        // 当前控制候选和认证子通道照常工作。
+        h.dials[1].events.onConnected()
+        h.dials[1].events.onData("ok".toByteArray())
+        h.dials[2].events.onConnectFailed("合成认证失败")
+        assertEquals(listOf("connected 102", "data 102 ok", "error 103"), h.results.lines)
+        h.executor.closeAll()
+    }
+
+    @Test
+    fun sameIdRedialClosesPreviousInstanceAndRejectsItsCallbacksAndCloseRfcommClearsTracking() {
+        val h = FallbackDialHarness()
+        h.executor.execute(WirelessAction.ConnectRfcomm(201, WirelessChannel.BLUETOOTH_CONTROL, "02:66:77:88:99:AA", controlUuid, 7))
+        val first = h.dials.single()
+        h.executor.execute(WirelessAction.ConnectRfcomm(201, WirelessChannel.BLUETOOTH_CONTROL, "02:66:77:88:99:AA", controlUuid, 8))
+        val second = h.dials[1]
+        assertEquals(listOf("start", "closeConnection"), first.calls)
+        assertEquals(listOf("start"), second.calls)
+        assertEquals(listOf("start:7", "close:7", "start:8"), h.timeline.toList())
+
+        first.events.onConnected()
+        first.events.onData("old".toByteArray())
+        first.events.onClosed()
+        assertTrue(h.results.lines.isEmpty(), "同 id 被替换的旧实例回调也应被拒绝")
+
+        second.events.onConnected()
+        assertEquals(listOf("connected 201"), h.results.lines)
+
+        // RfcommClose 已主动关掉该 id 后，后续新控制候选不会再重复 close 它。
+        h.executor.execute(WirelessAction.RfcommClose(201))
+        h.executor.execute(WirelessAction.ConnectRfcomm(202, WirelessChannel.BLUETOOTH_CONTROL, "02:66:77:88:99:AA", controlUuid, 6))
+        assertEquals(listOf("start", "closeConnection"), second.calls)
+    }
 }

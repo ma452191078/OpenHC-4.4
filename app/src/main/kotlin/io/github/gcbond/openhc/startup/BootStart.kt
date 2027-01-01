@@ -125,7 +125,8 @@ internal object BootStart {
 
     /** 本应用的悬浮窗权限页。 */
     fun overlaySettingsIntent(context: Context): Intent =
-        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri())
+        // 与 Settings.ACTION_MANAGE_OVERLAY_PERMISSION 同值；调用方仅在 API 23+ 分支使用，字面量避免 InlinedApi。
+        Intent("android.settings.action.MANAGE_OVERLAY_PERMISSION", "package:${context.packageName}".toUri())
 
     /** 本应用的系统设置页（有的车机把自启动、悬浮窗开关放在这里）。 */
     fun appDetailsIntent(context: Context): Intent =

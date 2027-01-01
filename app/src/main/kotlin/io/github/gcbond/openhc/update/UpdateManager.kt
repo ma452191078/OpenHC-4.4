@@ -37,7 +37,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 网络请求都在单独线程跑，状态经 [addListener] 回到主线程。
  */
-class UpdateManager(context: Context) {
+class UpdateManager(context: Context, private val isProjectionActive: () -> Boolean = { false }) {
 
     private val appContext = context.applicationContext
     private val settings = UpdatePreferences(appContext)
@@ -62,6 +62,9 @@ class UpdateManager(context: Context) {
     private var strictTlsFailed = false
 
     val state: UpdateUiState get() = current
+
+    /** 当前是否投屏活跃（供界面决定「立即安装」按钮要不要提示会中断投屏）。 */
+    val projectionActive: Boolean get() = runCatching { isProjectionActive() }.getOrDefault(false)
 
     fun addListener(listener: (UpdateUiState) -> Unit) {
         listeners += listener
@@ -133,8 +136,8 @@ class UpdateManager(context: Context) {
         )
         worker.execute {
             try {
-                val dir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, DIR).apply { mkdirs() }
-                val target = File(dir, UpdateVersions.assetName(release.version))
+                val target = targetApk(release)
+                target.parentFile?.mkdirs()
                 if (!target.isFile || !sha256(target).equals(sha, ignoreCase = true)) {
                     if (target.isFile) target.delete()
                     if (!downloadToFile(release, target)) {
@@ -161,12 +164,90 @@ class UpdateManager(context: Context) {
                     publish(current.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_signature))
                     return@execute
                 }
-                install(target)
+                if (UpdateInstallPolicy.shouldDeferInstall(projectionActive)) {
+                    Log.i(TAG, "安装包已下载并校验通过；当前正在投屏，暂不拉起安装器（断开投屏后点立即安装）")
+                    publish(
+                        current.copy(
+                            phase = UpdatePhase.READY_TO_INSTALL,
+                            progress = 100,
+                            messageRes = R.string.update_ready_deferred,
+                            detail = null,
+                        ),
+                    )
+                } else {
+                    install(target)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "下载安装包失败：${t.javaClass.simpleName} ${t.message}")
                 publish(current.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_download))
             }
         }
+    }
+
+    /**
+     * 车主主动点「立即安装」：在 worker 线程复核本地安装包的 SHA256 与签名后再拉起系统安装器。
+     * 投屏活跃时由车主主动点击也允许安装（界面已提示会中断投屏）；安装包被清理或校验不过则回退提示重新下载。
+     */
+    fun installNow() {
+        val snapshot = current
+        if (!UpdateInstallPolicy.canInstallNow(snapshot)) return
+        val release = snapshot.release ?: return
+        val target = targetApk(release)
+        if (!target.isFile) {
+            Log.w(TAG, "本地安装包不存在，回退为重新下载：${target.name}")
+            publish(
+                snapshot.copy(
+                    phase = UpdatePhase.AVAILABLE,
+                    progress = 0,
+                    messageRes = R.string.update_package_missing,
+                    detail = null,
+                    needsInstallPermission = false,
+                ),
+            )
+            return
+        }
+        val sha = release.sha256
+        if (sha.isNullOrBlank()) {
+            publish(snapshot.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_no_checksum, detail = null))
+            return
+        }
+        publish(
+            snapshot.copy(
+                phase = UpdatePhase.VERIFYING,
+                progress = 100,
+                messageRes = null,
+                detail = null,
+                needsInstallPermission = false,
+            ),
+        )
+        worker.execute {
+            try {
+                if (!target.isFile) {
+                    publish(current.copy(phase = UpdatePhase.AVAILABLE, progress = 0, messageRes = R.string.update_package_missing))
+                    return@execute
+                }
+                if (!sha256(target).equals(sha, ignoreCase = true)) {
+                    Log.w(TAG, "立即安装前 SHA256 复核不通过，删除安装包")
+                    target.delete()
+                    publish(current.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_checksum, detail = null))
+                    return@execute
+                }
+                if (!sameSignerAsInstalled(target)) {
+                    target.delete()
+                    publish(current.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_signature, detail = null))
+                    return@execute
+                }
+                install(target)
+            } catch (t: Throwable) {
+                Log.w(TAG, "立即安装校验失败：${t.javaClass.simpleName} ${t.message}")
+                publish(current.copy(phase = UpdatePhase.FAILED, messageRes = R.string.update_failed_install, detail = t.javaClass.simpleName))
+            }
+        }
+    }
+
+    private fun targetApk(release: ReleaseInfo): File {
+        val dir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, DIR)
+        return File(dir, UpdateVersions.assetName(release.version))
     }
 
     /** 取消正在进行的下载：断开连接，读循环随即退出。 */

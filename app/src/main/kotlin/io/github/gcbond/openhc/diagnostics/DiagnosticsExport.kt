@@ -1,6 +1,5 @@
 package io.github.gcbond.openhc.diagnostics
 
-import android.annotation.TargetApi
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -55,7 +54,7 @@ internal object DiagnosticsExport {
         }
     }
 
-    @TargetApi(Build.VERSION_CODES.Q)
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
     private fun saveToDownloads(app: Context, name: String, now: Date): Result {
         val resolver = app.contentResolver
         val values = ContentValues().apply {
@@ -93,8 +92,14 @@ internal object DiagnosticsExport {
 
     /** 把完整报告（同样脱敏）流式写进 [out]；导出写文件、上传写 gzip 都用它，不在内存里拼整份报告。阻塞，别在界面线程上调。 */
     internal fun writeReport(app: Context, out: OutputStream, now: Date) {
+        LogRecorder.flush()
         val writer = out.bufferedWriter(Charsets.UTF_8)
         writer.write(DiagnosticsReport.header(facts(app, now)))
+        val keyEvents = LogRecorder.keyEventFiles()
+        if (keyEvents.isNotEmpty()) {
+            writer.write(DiagnosticsReport.section("会话关键事件轨迹（独立持久化，不受周期日志刷屏挤掉影响）"))
+            for (file in keyEvents) copy(file, writer)
+        }
         val crashes = LogRecorder.crashFiles()
         if (crashes.isNotEmpty()) {
             writer.write(DiagnosticsReport.section("崩溃记录（应用自记优先；没有 Java 堆栈时看 native 段）"))

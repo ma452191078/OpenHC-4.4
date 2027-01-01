@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="guide_pairing_timeout_hint">排查建议：①确认手机蓝牙已开启；②扫码后紧盯手机屏幕，弹出「配对 / HiCar 连接 / 允许访问」确认框时请点允许；③可先在车机系统蓝牙设置里与手机配对好，再点下方「继续等待」。</string>
+    <string name="wireless_action_keep_waiting">继续等待</string>
+    <string name="guide_wifi_join_timeout_hint">排查建议：请留意手机是否弹出「是否切换当前 WLAN」确认框（如有请点允许），或确认热点信道是否与车机设置一致，保持手机在车机附近重试。</string>
+    <string name="settings_fps_60_warning">当前车机性能有限，60fps 可能导致画面卡顿或断连，推荐使用 30fps</string>
+    <string name="settings_fps_60_inline_hint">提示：60fps 超出部分车机解码稳妥负载，可能导致卡顿或断连，建议用 30fps。</string>
+    <string name="action_switch_to_wireless">切回无线</string>
+    <string name="wired_only_wait_hint">当前开着「只用数据线连接」：若车里没插 USB 手机会一直等插线，可点下方「切回无线」按钮或顶部「无线」。</string>
+</resources>

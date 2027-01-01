@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 投屏避让：已下载校验完成但暂不拉起安装器 -->
+    <string name="update_ready_deferred">新版本已下载完成。为避免打断投屏，断开后点下方按钮安装</string>
+    <string name="update_install_now">立即安装</string>
+    <string name="update_install_now_interrupt">立即安装（会中断投屏）</string>
+    <string name="update_package_missing">本地安装包已被清理，请重新下载</string>
+</resources>

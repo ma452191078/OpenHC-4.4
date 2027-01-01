@@ -37,7 +37,24 @@ internal class SilentBootWatch(
     private var done = false
 
     fun start() {
+        val wireless = app.wirelessIfCreated
+        val wirelessActive = wireless?.isActive == true
         val kind = if (BootStartPolicy.isFreshBoot(sinceBootMillis)) "系统刚启动" else "系统已运行 ${sinceBootMillis / 60_000} 分钟"
+        when (BootStartPolicy.onBootBroadcast(sinceBootMillis, wirelessActive)) {
+            BootAction.IGNORE -> {
+                Log.i(BootStart.TAG, "忽略运行中重发的开机广播（静默连接开着），无线状态=${wireless?.state?.value?.phase}")
+                done = true
+                pending?.finish()
+                return
+            }
+            BootAction.SURFACE_ONLY -> {
+                Log.i(BootStart.TAG, "收到开机广播（$kind）：无线活动=$wirelessActive，只把界面带到前台，不触发静默连接或等插线")
+                done = true
+                BootLaunchWatch(app, pending, surfaceOnly = true).start()
+                return
+            }
+            BootAction.START_WIRED -> Unit
+        }
         // 有线没启用时不去等插线：开机静默只走无线。
         val wiredEnabled = AppSettings(app).wiredEnabled
         route = SilentConnectPolicy.route(
@@ -52,11 +69,10 @@ internal class SilentBootWatch(
         if (route.opensUi) return openUi("后台等待缺前提（$route）")
         // 先记一笔：进程之后被收掉的话，设置页至少知道开机广播送到了。
         record(BootOutcome.PENDING)
-        when {
-            route == BootRoute.SILENT_WIRED -> startWired()
-            // 5.0 无线恢复：静默走无线的门与 SilentConnectPolicy 的选路口径对齐（hotspotSupported = 4.3 起）。
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2 -> app.wireless.onSilentBoot()
-            else -> return openUi("这台车机开不了无线热点")
+        // minSdk 已为 API 18（4.3）：热点与无线调度均从 4.3 起可用，无需再保留低于 4.3 的分支。
+        when (route) {
+            BootRoute.SILENT_WIRED -> startWired()
+            else -> app.wireless.onSilentBoot()
         }
         startedAt = SystemClock.elapsedRealtime()
         handler.postDelayed(::check, SilentConnectPolicy.POLL_MS)
@@ -64,8 +80,7 @@ internal class SilentBootWatch(
 
     /** 和界面上点「开始」一样的顺序：无线在等回连的话先让出，再开始有线。 */
     private fun startWired() {
-        // 5.0 无线恢复：无线调度建在 4.3 起（与热点支持同口径）。
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) app.wireless.yieldToWired()
+        app.wireless.yieldToWired()
         app.connection.start()
     }
 

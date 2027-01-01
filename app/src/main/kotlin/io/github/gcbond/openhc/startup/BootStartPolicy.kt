@@ -65,6 +65,22 @@ object BootStartPolicy {
 
     fun isFreshBoot(sinceBootMillis: Long): Boolean = sinceBootMillis < FRESH_BOOT_LIMIT_MS
 
+    /**
+     * 收到开机广播时怎么处理。CS11 等熄火不断电的车机运行中会重发 BOOT_COMPLETED：
+     * - 非冷启动（系统已运行满 5 分钟）且无线活动/投屏中：直接忽略，绝不打断无线；
+     * - 无线已在进行（即使冷启动）：最多把界面带到前台看状态，不触发有线自动开始去抢占无线；
+     * - 冷启动且无线空闲：允许原有自动开始（等插线或静默连接）。
+     */
+    fun onBootBroadcast(sinceBootMillis: Long, wirelessActive: Boolean): BootAction = when {
+        !isFreshBoot(sinceBootMillis) -> if (wirelessActive) BootAction.IGNORE else BootAction.SURFACE_ONLY
+        wirelessActive -> BootAction.SURFACE_ONLY
+        else -> BootAction.START_WIRED
+    }
+
+    /** BOOT 来源的自动开始能不能停掉无线切有线：只有冷启动且当前无线不在进行时才可以。 */
+    fun shouldPreemptWirelessForBoot(sinceBootMillis: Long, wirelessActive: Boolean): Boolean =
+        isFreshBoot(sinceBootMillis) && !wirelessActive
+
     /** 检查时界面不在前台就再开一次，只补一次。 */
     fun shouldRetry(inFront: Boolean, retried: Boolean): Boolean = !inFront && !retried
 
@@ -85,6 +101,18 @@ object BootStartPolicy {
      */
     fun bootSeenSinceInstall(last: BootRecord?, installStamp: Long): Boolean =
         last != null && last.installStamp == installStamp
+}
+
+/** 开机广播进来后的处理动作（[BootStartPolicy.onBootBroadcast]）。 */
+enum class BootAction {
+    /** 允许走原有开机自动开始连接流程。 */
+    START_WIRED,
+
+    /** 只把界面带到前台显示当前连接状态，不自动开始有线、不停止无线。 */
+    SURFACE_ONLY,
+
+    /** 直接忽略广播，不打开界面也不改变连接。 */
+    IGNORE,
 }
 
 /** 开机打开界面的结果。 */

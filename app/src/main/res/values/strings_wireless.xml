@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 无线连接（扫码 → 蓝牙 → 车机开热点 → 投屏） -->
-    <string name="wireless_tagline">手机扫码，经蓝牙配对后走 WiFi 投屏，无需插线。需打开车机蓝牙。</string>
 
     <string name="wireless_action_start">开始无线连接</string>
     <string name="wireless_action_reconnect">自动重连</string>
     <string name="wireless_action_grant">授权</string>
-    <string name="wireless_action_app_settings">去系统设置</string>
     <string name="wireless_action_enable_bt">打开蓝牙</string>
     <string name="wireless_action_fill_bt">去填写蓝牙地址</string>
 
@@ -56,12 +54,6 @@
     <string name="wireless_end_auth_closed">配对未完成（取消或二维码过期），请重新开始。</string>
     <string name="wireless_end_not_trusted">没有这台手机的配对记录，请在手机上删除车机后重新扫码。</string>
     <string name="wireless_end_auth_failed">认证失败（%1$s）</string>
-    <string name="wireless_end_step_bluetooth">蓝牙连接失败（%1$s）</string>
-    <string name="wireless_end_step_auth">认证失败（%1$s）</string>
-    <string name="wireless_end_step_negotiation">协商 WiFi 连接失败（%1$s）</string>
-    <string name="wireless_end_reconnect">自动连接失败（%1$s），可点「开始无线连接」重试。</string>
-    <string name="wireless_end_reconnect_pairing">手机不再信任此车机，请重新扫码配对。</string>
-    <string name="wireless_end_internal">内部错误（%1$s）</string>
 
     <!-- 通知 -->
     <string name="wireless_notification_waiting">OpenHC 无线连接</string>

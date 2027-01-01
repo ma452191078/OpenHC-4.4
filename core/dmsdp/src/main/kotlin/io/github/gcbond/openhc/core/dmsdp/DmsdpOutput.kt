@@ -299,6 +299,16 @@ sealed class DmsdpEvent : DmsdpOutput {
         override fun toString() = "MessageMetadata(module=$module, ${String(this.data, Charsets.UTF_8).take(160)})"
     }
 
+    /** 手机经 cmdId=5 通告了元数据独立 TCP 端口（仅新通告接受时发出，重试同一端口不重复发）。 */
+    class MetadataPortAnnounced(val port: Int) : DmsdpEvent() {
+        override fun toString() = "MetadataPortAnnounced($port)"
+    }
+
+    /** 元数据独立 TCP 通道的连接状态变化（连上 OPEN、活跃期断开时发出；重试过程不刷未变化状态）。 */
+    class MetadataChannelState(val connected: Boolean, val port: Int, val detail: String) : DmsdpEvent() {
+        override fun toString() = "MetadataChannelState(connected=$connected, port=$port, $detail)"
+    }
+
     /** 元数据独立 TCP 通道（SocketDataChannel）的连接/解析状态说明，供诊断日志记录。 */
     class MetadataSocketNote(val text: String) : DmsdpEvent() {
         override fun toString() = "元数据通道：$text"

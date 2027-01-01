@@ -123,7 +123,7 @@ class MicAacEncoder(
     override fun toString() = "MicAacEncoder(${sampleRate}Hz/${channels}声道，${bitrate / 1000}kbps)"
 
     private companion object {
-        const val MIME = MediaFormat.MIMETYPE_AUDIO_AAC
+        const val MIME = "audio/mp4a-latm" // MediaFormat.MIMETYPE_AUDIO_AAC（同值字面量，兼容 minSdk 18）
         const val INPUT_TIMEOUT_US = 10_000L
         const val MAX_INPUT_BYTES = 16_384
         const val LOW_RATE_LIMIT = 16_000

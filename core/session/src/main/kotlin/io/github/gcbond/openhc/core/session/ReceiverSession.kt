@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.core.session
 
 import io.github.gcbond.openhc.core.auth.HiCarAuthAction
 import io.github.gcbond.openhc.core.common.MalformedMessageException
+import io.github.gcbond.openhc.core.common.codec.JsonCodec
 import io.github.gcbond.openhc.core.dmsdp.DmsdpAction
 import io.github.gcbond.openhc.core.dmsdp.DmsdpChannel
 import io.github.gcbond.openhc.core.dmsdp.DmsdpEvent
@@ -16,6 +17,7 @@ import io.github.gcbond.openhc.core.hisight.HiSightChannel
 import io.github.gcbond.openhc.core.hisight.HiSightInput
 import io.github.gcbond.openhc.core.hisight.HiSightOutput
 import io.github.gcbond.openhc.core.nearby.NearbySession
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * 一次有线投屏连接的会话编排：持有 nearby、auth、dmsdp、hisight 四层的会话对象，负责层与层之间的交接。
@@ -152,12 +154,14 @@ class ReceiverSession internal constructor(
     private var hisightEnded = false
     private var playAccepted = false
 
-    /** 当前触摸手势是否走 DMSDP 官方注入通道（DOWN 时定下来，整组手势保持一致）。 */
-    private var touchViaDmsdp: Boolean? = null
+    /** 当前触摸手势锁定的通道（DOWN 时选定，直到 UP 或会话结束不变；null = 无进行中的手势）。 */
+    private enum class TouchChannel { DMSDP, UIBC }
+    private var touchChannel: TouchChannel? = null
     private var touchDownMs = 0L
 
-    /** 上一帧触摸快照的触点，供 DMSDP 注入把多指增减还原成 POINTER_DOWN/POINTER_UP。 */
+    /** 上一帧车机侧已按下的触点，交给触摸纯状态机做多指增减转换。 */
     private var touchPoints: List<HiSightInput.Point> = emptyList()
+    private val touchReducer = TouchTransitionReducer()
 
     /** SETUP 给出的回控端口，等视频连上后再连；0 表示没有待连的。 */
     private var pendingRemotePort = 0
@@ -442,40 +446,7 @@ class ReceiverSession internal constructor(
      */
     fun sendInput(input: HiSightInput): List<SessionOutput> {
         if (ended || hisightEnded) return emptyList()
-        if (input is HiSightInput.Touch) {
-            val layer = dmsdp
-            val useDmsdp = when (input.action) {
-                HiSightInput.Touch.Action.DOWN -> {
-                    touchDownMs = System.nanoTime() / 1_000_000L
-                    touchPoints = emptyList()
-                    touchViaDmsdp = layer != null && layer.isEncrypted
-                    touchViaDmsdp == true
-                }
-                else -> touchViaDmsdp == true && layer != null && layer.isEncrypted
-            }
-            if (useDmsdp && layer != null) {
-                val out = Out()
-                try {
-                    handleDmsdp(sendDmsdpTouch(layer, input), out)
-                    if (input.action == HiSightInput.Touch.Action.UP) touchViaDmsdp = null
-                    if (input.action != HiSightInput.Touch.Action.MOVE && input.points.isNotEmpty()) {
-                        val first = input.points.first()
-                        diag(SessionLayer.HISIGHT, "触摸(DMSDP) ${input.action} (${first.x},${first.y}) 触点=${input.points.size}", out)
-                    }
-                    return out.list
-                } catch (e: RuntimeException) {
-                    diag(SessionLayer.DMSDP, "DMSDP 触摸注入发送失败（${describe(e)}），本次手势回退 UIBC", out)
-                    touchViaDmsdp = null
-                    touchPoints = emptyList()
-                    // 继续走下面的 UIBC 兜底发送本次事件。
-                    val hs = hisight ?: return out.list
-                    val outputs = hs.sendInput(input)
-                    for (o in outputs) if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
-                    return out.list
-                }
-            }
-            if (input.action == HiSightInput.Touch.Action.UP) touchViaDmsdp = null
-        }
+        if (input is HiSightInput.Touch) return sendTouch(input)
         val hs = hisight ?: return emptyList()
         val outputs = hs.sendInput(input)
         val out = Out()
@@ -488,62 +459,154 @@ class ReceiverSession internal constructor(
     }
 
     /**
-     * 把一帧触摸快照翻成官方 `DMSDPAdapter.sendHiSightMotionEvent` 的 MotionEvent Parcel（module=1 type=4）：
-     * 单指时 DOWN/MOVE/UP 直接对应；多指增减时用前后快照差补出 POINTER_DOWN/POINTER_UP，保证手机端触点状态正确。
+     * 触摸分发：DOWN 时根据 DMSDP 加密就绪状态选定本组手势的固定通道，直到 UP 或会话结束不中途切换。
+     * - DMSDP 就绪：多指增减由 [TouchTransitionReducer] 转成 DOWN/POINTER_DOWN/POINTER_UP/MOVE/UP；
+     *   DOWN 阶段失败尚未形成完整手势，清理本地状态后回退 UIBC；手势中途失败不回放 UIBC（避免 UIBC 状态机缺 DOWN、
+     *   或手机重复 DOWN/遗留触点），只做一次尽力抬起并丢弃本组剩余 MOVE/UP，下一组手势重新选路。
+     * - DMSDP 未就绪：整组走 UIBC 快照协议（手机按快照差识别多指增减，UP 只带 1 点结束整组）。
      */
-    private fun sendDmsdpTouch(layer: DmsdpLayer, touch: HiSightInput.Touch): List<DmsdpOutput> {
-        val nowMs = maxOf(System.nanoTime() / 1_000_000L, touchDownMs)
-        val events = ArrayList<Pair<Int, List<HiSightInput.Point>>>()
+    private fun sendTouch(touch: HiSightInput.Touch): List<SessionOutput> {
+        val out = Out()
         when (touch.action) {
             HiSightInput.Touch.Action.DOWN -> {
-                touchPoints = touch.points
-                events += MotionEventParcel.ACTION_DOWN to touch.points
-            }
-            HiSightInput.Touch.Action.MOVE -> {
-                val prev = touchPoints
-                val prevIds = prev.map { it.id }.toSet()
-                val curIds = touch.points.map { it.id }.toSet()
-                val added = touch.points.filter { it.id !in prevIds }
-                if (added.isNotEmpty()) {
-                    val idx = touch.points.indexOfFirst { it.id == added.first().id }
-                    events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_DOWN, idx) to touch.points
-                }
-                val removed = prev.filter { it.id !in curIds }
-                var remaining = prev
-                for (p in removed) {
-                    val idx = remaining.indexOfFirst { it.id == p.id }
-                    if (idx >= 0) {
-                        events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_UP, idx) to remaining
-                        remaining = remaining.filterIndexed { i, _ -> i != idx }
+                // 前一组手势若因异常没收到 UP 就收到新 DOWN：先清掉本地遗留状态，重新开始。
+                touchPoints = emptyList()
+                touchDownMs = System.nanoTime() / 1_000_000L
+                val layer = dmsdp
+                if (layer != null && layer.isEncrypted) {
+                    val transition = touchReducer.reduce(emptyList(), touch)
+                    try {
+                        handleDmsdp(sendDmsdpMotions(layer, touch, transition.motions), out)
+                        touchPoints = transition.nextPoints
+                        touchChannel = TouchChannel.DMSDP
+                        logDmsdpTouch(touch, out)
+                        return out.list
+                    } catch (e: RuntimeException) {
+                        diag(SessionLayer.DMSDP, "DMSDP 触摸按下失败（${describe(e)}），清理状态后本组手势走 UIBC", out)
+                        touchPoints = emptyList()
+                        touchChannel = TouchChannel.UIBC
+                        sendUibcTouch(touch, out)
+                        return out.list
                     }
                 }
-                if (added.isEmpty() && removed.isEmpty()) {
-                    events += MotionEventParcel.ACTION_MOVE to touch.points
-                } else if (touch.points.isNotEmpty() && added.isEmpty()) {
-                    events += MotionEventParcel.ACTION_MOVE to touch.points
-                }
-                touchPoints = touch.points
+                touchChannel = TouchChannel.UIBC
+                sendUibcTouch(touch, out)
+                return out.list
             }
-            HiSightInput.Touch.Action.UP -> {
-                var remaining = touchPoints
-                while (remaining.size > 1) {
-                    val idx = remaining.size - 1
-                    events += MotionEventParcel.withPointerIndex(MotionEventParcel.ACTION_POINTER_UP, idx) to remaining
-                    remaining = remaining.dropLast(1)
+
+            HiSightInput.Touch.Action.MOVE, HiSightInput.Touch.Action.UP -> {
+                when (touchChannel) {
+                    TouchChannel.UIBC -> {
+                        sendUibcTouch(touch, out)
+                        return out.list
+                    }
+                    TouchChannel.DMSDP -> {
+                        val layer = dmsdp
+                        val transition = touchReducer.reduce(touchPoints, touch)
+                        if (layer != null) {
+                            try {
+                                handleDmsdp(sendDmsdpMotions(layer, touch, transition.motions), out)
+                                touchPoints = transition.nextPoints
+                                if (touch.action == HiSightInput.Touch.Action.UP) {
+                                    touchChannel = null
+                                    touchPoints = emptyList()
+                                }
+                                logDmsdpTouch(touch, out)
+                                return out.list
+                            } catch (e: RuntimeException) {
+                                diag(SessionLayer.DMSDP, "DMSDP 触摸中途发送失败（${describe(e)}），尽力抬起并保持本组不再切 UIBC", out)
+                            }
+                        } else {
+                            diag(SessionLayer.DMSDP, "DMSDP 层已释放，本组剩余触摸事件丢弃并清理本地状态", out)
+                        }
+                        // 尽力让手机抬起已按下的触点（若通道还能用），本地清空；后续 MOVE/UP 在 touchChannel=null 下被忽略。
+                        releaseDmsdpTouchesQuietly(out)
+                        touchChannel = null
+                        touchPoints = emptyList()
+                        return out.list
+                    }
+                    null -> {
+                        // 没有车机侧记录的活动手势：不往 UIBC/DMSDP 发送孤立 MOVE/UP，避免底层编码器状态错乱或手机残留触点。
+                        if (touch.action == HiSightInput.Touch.Action.UP) touchPoints = emptyList()
+                        return out.list
+                    }
                 }
-                val upPoints = touch.points.ifEmpty { remaining }
-                events += MotionEventParcel.ACTION_UP to upPoints
-                touchPoints = emptyList()
             }
         }
+    }
+
+    private fun sendUibcTouch(touch: HiSightInput.Touch, out: Out) {
+        val hs = hisight
+        if (hs == null) {
+            touchChannel = null
+            touchPoints = emptyList()
+            return
+        }
+        try {
+            val outputs = hs.sendInput(touch)
+            for (o in outputs) if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
+            if (touch.action == HiSightInput.Touch.Action.UP) {
+                touchChannel = null
+                touchPoints = emptyList()
+            } else {
+                touchPoints = touch.points
+            }
+            if (touch.action != HiSightInput.Touch.Action.MOVE && touch.points.isNotEmpty()) {
+                val first = touch.points.first()
+                diag(SessionLayer.HISIGHT, "触摸(UIBC) ${touch.action} (${first.x},${first.y}) 触点=${touch.points.size}", out)
+            }
+        } catch (e: RuntimeException) {
+            // 底层 UIBC 编码器有自己的状态机（如协商事件不支持或状态不匹配）：只记日志并复位，不把异常抛给界面线程。
+            diag(SessionLayer.HISIGHT, "UIBC 触摸发送失败（${describe(e)}），本组手势触摸状态已重置", out)
+            touchChannel = null
+            touchPoints = emptyList()
+        }
+    }
+
+    private fun logDmsdpTouch(touch: HiSightInput.Touch, out: Out) {
+        if (touch.action != HiSightInput.Touch.Action.MOVE && touch.points.isNotEmpty()) {
+            val first = touch.points.first()
+            diag(SessionLayer.HISIGHT, "触摸(DMSDP) ${touch.action} (${first.x},${first.y}) 触点=${touch.points.size}", out)
+        }
+    }
+
+    /** 把状态机产出的动作序列交给 DmsdpLayer；先全部生成输出再统一 handleDmsdp，避免中途异常只发半个动作批次。 */
+    private fun sendDmsdpMotions(
+        layer: DmsdpLayer,
+        touch: HiSightInput.Touch,
+        motions: List<TouchTransitionReducer.Motion>,
+    ): List<DmsdpOutput> {
+        val nowMs = maxOf(System.nanoTime() / 1_000_000L, touchDownMs)
         val outputs = ArrayList<DmsdpOutput>()
-        for ((action, points) in events) {
-            if (points.isEmpty()) continue
-            val synthetic = HiSightInput.Touch(touch.action, points, touch.width, touch.height)
-            val bytes = MotionEventParcel.encode(synthetic, touchDownMs, nowMs, action = action, points = points)
+        for (m in motions) {
+            if (m.points.isEmpty()) continue
+            val bytes = MotionEventParcel.encode(touch, touchDownMs, nowMs, action = m.action, points = m.points)
             outputs += layer.sendDeviceData(MotionEventParcel.MODULE_HICAR, MotionEventParcel.TYPE_MOTION_EVENT, bytes)
         }
         return outputs
+    }
+
+    private fun releaseDmsdpTouchesQuietly(out: Out) {
+        val layer = dmsdp
+        val held = touchPoints
+        if (layer == null || held.isEmpty()) return
+        try {
+            val touch = HiSightInput.Touch(HiSightInput.Touch.Action.UP, listOf(held.last()), 1, 1)
+            val motions = touchReducer.release(held)
+            // 逐个编码发送，尽力让手机收到 UP（即使中途某条失败也继续发最后一条 UP）。
+            val nowMs = maxOf(System.nanoTime() / 1_000_000L, touchDownMs)
+            for (m in motions) {
+                if (m.points.isEmpty()) continue
+                val bytes = MotionEventParcel.encode(touch, touchDownMs, nowMs, action = m.action, points = m.points)
+                try {
+                    handleDmsdp(layer.sendDeviceData(MotionEventParcel.MODULE_HICAR, MotionEventParcel.TYPE_MOTION_EVENT, bytes), out)
+                } catch (_: RuntimeException) {
+                    // 通道可能已坏，继续尝试最后一条 UP。
+                }
+            }
+        } catch (_: RuntimeException) {
+            // 收尾释放绝不抛异常。
+        }
     }
 
     /**
@@ -756,7 +819,10 @@ class ReceiverSession internal constructor(
                         diag(SessionLayer.DMSDP, "文件分享没有启用，忽略连接请求（${o.channel}）", out)
                     }
                 }
-                is DmsdpAction.Close -> close(dmsdpEndpoint(o.channel), out)
+                is DmsdpAction.Close -> {
+                    // 元数据通道关闭要把 metadataConn 引用一并清掉，避免 finish 或后续重连还拿着旧实例。
+                    if (o.channel == DmsdpChannel.METADATA) closeMetadata(out) else close(dmsdpEndpoint(o.channel), out)
+                }
                 is DmsdpAction.OpenAudioListeners -> openAudioListeners(o.transport == AudioTransport.UDP, out)
                 DmsdpAction.CloseAudioTransport -> closeAudio(out)
                 DmsdpAction.OpenMicListener -> openMicListener(out)
@@ -774,6 +840,24 @@ class ReceiverSession internal constructor(
                     out.add(SessionEvent.NavigationFocus(o.module, String(o.data, Charsets.UTF_8)))
                 is DmsdpEvent.MessageMetadata ->
                     out.add(SessionEvent.MessageMetadata(o.module, String(o.data, Charsets.UTF_8)))
+                is DmsdpEvent.UnhandledDeviceData -> {
+                    if (o.type == TYPE_PEER_DISCONNECT_MARKER) {
+                        // 518 断开原因标记：转成专门事件供控制器决定回连策略，不再只混在通用 DmsdpEvent 诊断里。
+                        val flag = parsePeerDisconnectFlag(o.data)
+                        out.add(SessionEvent.PeerDisconnectMarker(flag))
+                        val flagText = when (flag) {
+                            true -> "1"
+                            false -> "0"
+                            null -> "null"
+                        }
+                        diag(SessionLayer.DMSDP, "手机发来断开原因标记 isUserDisconnect=$flagText", out)
+                    } else {
+                        diag(SessionLayer.DMSDP, o.toString(), out)
+                    }
+                }
+                is DmsdpEvent.MetadataPortAnnounced -> out.add(SessionEvent.MetadataPortAnnounced(o.port))
+                is DmsdpEvent.MetadataChannelState ->
+                    out.add(SessionEvent.MetadataChannelState(o.connected, o.port, o.detail))
                 // 投屏服务的前后台切换：202 暂停（用户点了车辆品牌图标等，要回车机界面），203 恢复。
                 is DmsdpEvent.ServiceStatusChanged -> when {
                     o.serviceType == SERVICE_TYPE_DISPLAY && o.action == SERVICE_ACTION_PAUSE ->
@@ -1017,6 +1101,12 @@ class ReceiverSession internal constructor(
 
     private fun finish(reason: EndReason, out: Out) {
         if (ended) return
+        // 会话收尾时仍在 DMSDP 上按着的触点尽力抬起；UIBC 的触点由随后的 hs.shutdown() → release() 抬起。
+        if (touchChannel == TouchChannel.DMSDP && touchPoints.isNotEmpty()) {
+            releaseDmsdpTouchesQuietly(out)
+        }
+        touchChannel = null
+        touchPoints = emptyList()
         ended = true
         val hs = hisight
         if (hs != null && !hisightEnded) {
@@ -1026,6 +1116,8 @@ class ReceiverSession internal constructor(
                 if (o is HiSightOutput.Send) write(hisightEndpoint(o.channel), o.bytes, out)
             }
         }
+        // 无条件先关掉并清空元数据连接（含 CONNECTING 中、d.close() 没发 Close 的情况），再关其它资源。
+        closeMetadata(out)
         val d = dmsdp
         if (d != null) {
             for (o in quietly { d.close() }) {
@@ -1036,7 +1128,6 @@ class ReceiverSession internal constructor(
             hisightControl, video, remote,
             audioListener?.accept, audioListener,
             micListener?.accept, micListener,
-            metadataConn,
             keepAlive, dmsdpControl, dmsdpControlListener, dmsdpConn, dmsdpListener,
             authConn, authListener,
             control, controlListener,
@@ -1147,5 +1238,25 @@ class ReceiverSession internal constructor(
         const val SERVICE_ACTION_RESUME = 203
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
+    }
+}
+
+private const val TYPE_PEER_DISCONNECT_MARKER = 518
+
+/**
+ * 解析 type 518 正文里的 `isUserDisconnect`：数字/字符串 `1` 为 true，`0` 为 false；
+ * 缺字段、JSON 不合法、非对象或非 0/1 取值一律返回 null（未知），绝不抛出。
+ */
+internal fun parsePeerDisconnectFlag(data: ByteArray): Boolean? {
+    val obj = try {
+        JsonCodec.parseObject(String(data, Charsets.UTF_8).trim { it.isWhitespace() || it == '\u0000' }, "type 518")
+    } catch (e: Exception) {
+        return null
+    }
+    val value = obj["isUserDisconnect"] as? JsonPrimitive ?: return null
+    return when (value.content.trim()) {
+        "1" -> true
+        "0" -> false
+        else -> null
     }
 }

@@ -38,6 +38,8 @@ import io.github.gcbond.openhc.core.session.DisplaySettings
 import io.github.gcbond.openhc.core.session.EndReason
 import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
+import io.github.gcbond.openhc.diagnostics.LogRecorder
+import io.github.gcbond.openhc.hicar.HicarMetadataPolicy
 import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.core.session.WirelessEvent
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
@@ -68,6 +70,8 @@ import java.io.File
 import java.io.IOException
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /**
@@ -195,7 +199,8 @@ class WirelessController(
 
     /** 正在等界面带到前台再拨（那 1.5 秒里别的入口不拨，免得拨成另一台）。 */
     private var waitingForUi = false
-    private var autoRetry: Runnable? = null
+    /** 音视频异常自愈排队中的重连任务（统一受管：停止、切有线、开始新连接都会取消，绝不写匿名不可取消的延时任务）。 */
+    private var recoveryRetry: Runnable? = null
     private var lastWiredActive = false
 
     /**
@@ -203,7 +208,7 @@ class WirelessController(
      * 不提示失败。连上、用户开始/停止、或界面离开前台时停。
      */
     private var silentRetry: Runnable? = null
-    private var silentRetryDelayMs = SILENT_RETRY_MIN_MS
+    private var silentRetryDelayMs = WirelessRetryBackoff.SILENT_RETRY_MIN_MS
 
     /** 视频掉流看门狗：已经提示过、上次重试的时间（防止反复重连）。 */
     private var stallAnnounced = false
@@ -227,11 +232,14 @@ class WirelessController(
     /** 多久看一次有没有视频数据。 */
     private val STALL_CHECK_MS = 1_000L
 
+    /** 元数据看门狗巡检间隔（内部触发门槛在 [HicarMetadataPolicy] 控制，不频繁发 514）。 */
+    private val METADATA_WATCHDOG_CHECK_MS = 5_000L
+
     /** 多久没画面就切到「等待画面」提示。 */
     private val STALL_HINT_MS = 3_000L
 
     /** 多久没画面就结束本次连接、自动重连。 */
-    private val STALL_RETRY_MS = 10_000L
+    private val STALL_RETRY_MS = 15_000L
 
     /** 最近这么久内还收到过可播放音频，就认为手机仍在送声：此时不把「没画面」当成断流重连。 */
     private val STALL_AUDIO_ACTIVE_MS = 3_000L
@@ -246,64 +254,57 @@ class WirelessController(
     private val STALL_RETRY_DELAY_MS = 3_000L
 
     /**
-     * 音频不通（连续 SETUP 无应答）重连的间隔，按连击取档（1→5s、2→15s、3→40s、更多→80s 封顶）。
-     * 手机侧服务半死时重连多半没用，每几秒断一次地循环只会让车主看到反复断连（实测一台手机连了 6 轮）。
-     * 投屏重新开始时清零（见 VideoStarted）。
+     * 音频不通连续重连的次数（间隔见 [WirelessRetryBackoff.audioDeadRetryDelayMs]）。
+     * 只在「收到新的可播放音频包」或车主手动开始时清零——VideoStarted 不代表音频已通。
      */
-    private val AUDIO_DEAD_RETRY_DELAYS = longArrayOf(5_000L, 15_000L, 40_000L, 80_000L)
-
-    /** 音频不通连续重连的次数（按上面的档位取间隔）。 */
     private var audioDeadStreak = 0
 
-    /** 无线视频码率档位（0 = 最高，越大越低），见 [evaluateBitrateStep]。
-     *  最高档 5M（原 6M）：2.4GHz 热点满 6M 时仍会间歇断流（实测 6M 下 8 分钟就断流一次，降 4.5M 后稳定），
-     *  留点余量直接把初始档定在 5M。 */
-    private val BITRATE_STEPS = intArrayOf(5_000_000, 4_500_000, 3_000_000, 2_000_000)
+    /** 518 非用户断开（isUserDisconnect=0 或未给）后的连续直接回连次数；VideoStarted 或手动启停时清零。 */
+    private var peerDisconnectStreak = 0
 
-    /** 这次连接里短暂停攒够这么多，收尾时把码率降一档（热点带宽撑不住的信号；实测一次连接 220 次的那种）。 */
-    private val STALL_DOWN_THRESHOLD = 15
+    /** 上次手动开始请求的时间（elapsedRealtime）：3 秒内的重复手动开始合并忽略（ISS-05）。 */
+    private var lastManualStartRequestedAtMs = 0L
 
-    /** 连续多少次「全程没有短暂停」的连接，把码率升回一档（要连续才升，免得来回震荡）。 */
-    private val GOOD_STREAK_UP = 2
+    /** 看门狗上次见到的音频包时间戳，用于识别「真的收到了新音频」。 */
+    private var lastSeenAudioPacketAt = 0L
+
+    /** 串行收尾后台线程：把阻塞数秒的 runner.close 与编解码/播放器释放从调度线程挪走。 */
+    private val teardownExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OpenHC-Wireless-Teardown").apply { isDaemon = true }
+    }
 
     /**
-     * 一次投屏过的连接收尾时评估码率档位：频繁短暂停 → 降一档（下次连接声明更低，热点压力小、画面更稳）；
-     * 全程没有短暂停 → 连续 [GOOD_STREAK_UP] 次升回一档（画质优先，但升要慢）。只对无线连接生效。
+     * 一次投屏过的连接收尾时评估码率档位并持久化。纯规则抽在 [WirelessBitratePolicy]：
+     * 档位 5M/4.5M/3M/2M，断流或短暂停满 15 次降一档，连续 2 次 0 短暂停升一档。
      */
     private fun evaluateBitrateStep(current: Attempt) {
-        if (!current.projected) return
         val prefs = wirelessPrefs
         val step = prefs.videoBitrateStep
-        when {
-            // 真断流重连（画面停 10 秒）是比频繁短暂停更强的降档信号：这次连接虽然结束前短暂停不一定攒够阈值，
-            // 但链路已经撑不住码率了，重连后直接用更低的一档。
-            current.stopReason == StopReason.VIDEO_STALL ->
-                if (step < BITRATE_STEPS.size - 1) {
-                    prefs.videoBitrateStep = step + 1
-                    Log.i(TAG, "视频断流触发重连：码率降一档，重连后声明 ${VideoClarity.describe(BITRATE_STEPS[step + 1])}")
-                } else {
-                    Log.i(TAG, "视频断流触发重连，码率已在最低档（${BITRATE_STEPS.last()} bit/s），不再降")
-                }
-            stallBurstCount >= STALL_DOWN_THRESHOLD ->
-                if (step < BITRATE_STEPS.size - 1) {
-                    prefs.videoBitrateStep = step + 1
-                    Log.i(
-                        TAG,
-                        "这次连接视频短暂停 $stallBurstCount 次（≥$STALL_DOWN_THRESHOLD），热点带宽撑不住：" +
-                            "码率降一档，下次连接声明 ${VideoClarity.describe(BITRATE_STEPS[step + 1])}",
-                    )
-                } else {
-                    Log.i(TAG, "这次连接视频短暂停 $stallBurstCount 次，码率已在最低档（${BITRATE_STEPS.last()} bit/s），不再降")
-                }
-            stallBurstCount == 0 -> {
-                goodStreak++
-                if (goodStreak >= GOOD_STREAK_UP && step > 0) {
-                    prefs.videoBitrateStep = step - 1
-                    goodStreak = 0
-                    Log.i(TAG, "连续 $GOOD_STREAK_UP 次连接没有短暂停，码率升回一档，下次连接声明 ${VideoClarity.describe(BITRATE_STEPS[step - 1])}")
-                }
+        val result = WirelessBitratePolicy.evaluate(
+            currentStep = step,
+            projected = current.projected,
+            videoStallRestart = current.stopReason == StopReason.VIDEO_STALL,
+            stallBursts = stallBurstCount,
+            goodStreakBefore = goodStreak,
+        )
+        goodStreak = result.goodStreak
+        val steps = WirelessBitratePolicy.STEPS
+        when (result.action) {
+            WirelessBitratePolicy.Action.DOWN_STALL -> {
+                prefs.videoBitrateStep = result.step
+                Log.i(TAG, "视频断流触发重连：码率降一档，重连后声明 ${VideoClarity.describe(steps[result.step])}")
             }
-            else -> goodStreak = 0
+            WirelessBitratePolicy.Action.DOWN_BURST -> {
+                prefs.videoBitrateStep = result.step
+                Log.i(TAG, "这次连接视频短暂停 $stallBurstCount 次（≥${WirelessBitratePolicy.STALL_DOWN_THRESHOLD}），热点带宽撑不住：码率降一档，下次声明 ${VideoClarity.describe(steps[result.step])}")
+            }
+            WirelessBitratePolicy.Action.UP_GOOD -> {
+                prefs.videoBitrateStep = result.step
+                Log.i(TAG, "连续 ${WirelessBitratePolicy.GOOD_STREAK_UP} 次连接没有短暂停，码率升回一档，下次声明 ${VideoClarity.describe(steps[result.step])}")
+            }
+            WirelessBitratePolicy.Action.ALREADY_MIN ->
+                Log.i(TAG, "短暂停 $stallBurstCount 次 / 断流重连，码率已在最低档（${steps.last()} bit/s），不再降")
+            WirelessBitratePolicy.Action.NONE -> Unit
         }
     }
 
@@ -321,6 +322,15 @@ class WirelessController(
             if (current == null || mutableState.value.phase != WirelessPhase.PROJECTING) {
                 stallAnnounced = false
                 return
+            }
+            // 真正收到可播放音频包才说明音频已恢复（VideoStarted 时音频可能仍在 SETUP 无应答），此时清音频退避连击。
+            val audioAt = current.audio.lastAudioPacketAtMillis
+            if (audioAt > 0L && audioAt != lastSeenAudioPacketAt) {
+                lastSeenAudioPacketAt = audioAt
+                if (audioDeadStreak != 0) {
+                    audioDeadStreak = 0
+                    Log.i(TAG, "收到新的可播放音频包：音频通道已恢复，音频重连退避计数清零")
+                }
             }
             // 手机自己把投屏切后台了（回车机界面）：没有画面是正常的，别重连。
             if (displayPaused) {
@@ -353,7 +363,10 @@ class WirelessController(
                         Log.w(TAG, "视频中断 ${age} 毫秒，但 ${STALL_RETRY_GUARD_MS / 1000} 秒内已经重试过，不再重连")
                     } else {
                         lastStallRetryAt = now
-                        Log.w(TAG, "视频中断 ${age} 毫秒，结束本次连接并重连")
+                        val audioSilentMs = if (current.audio.lastAudioPacketAtMillis > 0L) now - current.audio.lastAudioPacketAtMillis else -1L
+                        val audioDesc = if (audioSilentMs >= 0L) "${audioSilentMs}ms" else "从未收到"
+                        Log.w(TAG, "视频中断 ${age} 毫秒（音频最近收包距今 $audioDesc），结束本次连接并重连")
+                        LogRecorder.event("无线 #${current.id}：视频中断 ${age}ms（音频静默 ${audioSilentMs}ms）触发重连")
                         current.stopReason = StopReason.VIDEO_STALL
                         teardown(current)
                     }
@@ -465,7 +478,15 @@ class WirelessController(
      */
     fun start() = post {
         if (attempt != null) return@post
-        cancelAutoRetry()
+        val now = SystemClock.elapsedRealtime()
+        if (StartStopPolicy.isDuplicateManualStart(now, lastManualStartRequestedAtMs)) {
+            Log.i(TAG, "忽略 3 秒内的重复开始请求（距上次 ${now - lastManualStartRequestedAtMs} 毫秒），不重复重建监听")
+            return@post
+        }
+        lastManualStartRequestedAtMs = now
+        peerDisconnectStreak = 0
+        audioDeadStreak = 0
+        cancelRecoveryRetry()
         val last = if (wirelessPrefs.connectOnBluetooth) wirelessPrefs.lastPhone else null
         if (last != null) {
             beginReconnect(last, "用户开始连接", preemptWired = true, uiOpening = true)
@@ -480,6 +501,13 @@ class WirelessController(
      */
     fun startReconnect() = post {
         if (wirelessPrefs.wiredOnly) return@post
+        val now = SystemClock.elapsedRealtime()
+        if (StartStopPolicy.isDuplicateManualStart(now, lastManualStartRequestedAtMs)) {
+            Log.i(TAG, "忽略 3 秒内的重复开始连接请求（距上次 ${now - lastManualStartRequestedAtMs} 毫秒）")
+            return@post
+        }
+        lastManualStartRequestedAtMs = now
+        peerDisconnectStreak = 0
         val last = if (wirelessPrefs.connectOnBluetooth) wirelessPrefs.lastPhone else null
         if (last == null) {
             Log.i(TAG, "没有连成功过的手机，点「开始连接」就留在二维码页")
@@ -487,7 +515,9 @@ class WirelessController(
             return@post
         }
         userStopped = false
+        audioDeadStreak = 0
         cancelSilentRetry()
+        cancelRecoveryRetry()
         dialReplacingWaiting(last, "车主点了开始连接")
     }
 
@@ -516,7 +546,11 @@ class WirelessController(
 
     /** 「停止」：按顺序收尾，回到二维码页等扫码；之后不自动重连。 */
     fun stop() = post {
+        // 退避空窗期 attempt 可能为 null，停止意图同样必须记住并取消所有排队的重试任务。
+        userStopped = true
+        peerDisconnectStreak = 0
         cancelSilentRetry()
+        cancelRecoveryRetry()
         val current = attempt
         apply(WirelessSignal.StopRequested)
         if (current == null) {
@@ -524,7 +558,6 @@ class WirelessController(
             return@post
         }
         Log.i(TAG, "用户停止第 ${current.id} 次无线连接")
-        userStopped = true
         current.stopReason = StopReason.USER
         current.causes.onUserStop()
         teardown(current)
@@ -555,6 +588,7 @@ class WirelessController(
         if (active == lastWiredActive) return@post
         lastWiredActive = active
         if (active) {
+            cancelRecoveryRetry()
             yieldWaiting("有线连接开始了")
             if (attempt == null) {
                 setAutoHold(AutoHold.WIRED_ACTIVE)
@@ -574,6 +608,7 @@ class WirelessController(
 
     /** 有线马上要开始：手机还没连上的等待先让出；有线没真的开始（例如没给授权）时过一会儿回到等待。 */
     fun yieldToWired() = post {
+        cancelRecoveryRetry()
         yieldWaiting("有线要开始")
     }
 
@@ -588,7 +623,7 @@ class WirelessController(
     /** 设置里切了「只用数据线连接」：开 → 手机还没连上的无线（等扫码、在拨）立刻停，之后不做无线；关 → 刷新空闲说明。 */
     fun onWiredOnlyChanged() = post {
         syncBluetoothReceiver()
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         if (!wirelessPrefs.wiredOnly) {
             refreshIdleStatus("关掉了只用数据线连接")
             return@post
@@ -639,7 +674,7 @@ class WirelessController(
             block(WirelessNotice.TrustStoreUnavailable(e.message ?: e.javaClass.simpleName))
             return@post
         }
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         begin(Kind.MANUAL)
     }
 
@@ -679,8 +714,8 @@ class WirelessController(
     fun onServiceStartFailed(message: String) = post {
         wantsForeground = false
         // 两次等待之间、或自动进入的等待：都是自动回连这边的，安静放弃。
-        val automatic = autoRetry != null || state.value.autoReconnect
-        cancelAutoRetry()
+        val automatic = recoveryRetry != null || silentRetry != null || state.value.autoReconnect
+        cancelRecoveryRetry()
         val current = attempt
         if (current == null) {
             if (automatic) setAutoHold(AutoHold.FOREGROUND_UNAVAILABLE) else block(WirelessNotice.StartFailed(message))
@@ -702,7 +737,7 @@ class WirelessController(
         if (!wantsForeground) return@post
         Log.w(TAG, "前台服务被系统结束，停止无线连接")
         wantsForeground = false
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         val current = attempt ?: return@post
         apply(WirelessSignal.StopRequested)
         current.stopReason = StopReason.SERVICE_GONE
@@ -727,7 +762,7 @@ class WirelessController(
         if (attempt != null) return
         // 真开始了一次连接：静默重试排队作废，间隔回到最短（下次没连上重新退避）。
         cancelSilentRetry()
-        silentRetryDelayMs = SILENT_RETRY_MIN_MS
+        silentRetryDelayMs = WirelessRetryBackoff.SILENT_RETRY_MIN_MS
         userStopped = false
         if (wirelessPrefs.wiredOnly) return blocked(kind, WirelessNotice.WiredOnly, AutoHold.WIRED_ONLY)
         if (wiredActive()) {
@@ -841,13 +876,14 @@ class WirelessController(
                     val declared = it.bitrate
                     // 码率上限 = 6M 基准按自适应档位下调（见 [evaluateBitrateStep]：频繁短暂停的连接降档，
                     // 连续顺畅的连接升档）。热门点带宽紧的设备会停在自己合适的档位上。
-                    val cap = BITRATE_STEPS[wirelessPrefs.videoBitrateStep]
+                    val stepIndex = wirelessPrefs.videoBitrateStep.coerceIn(0, WirelessBitratePolicy.STEPS.lastIndex)
+                    val cap = WirelessBitratePolicy.STEPS[stepIndex]
                     val target = minOf(declared ?: cap, cap)
                     if (declared == null || declared > cap) {
                         Log.i(
                             TAG,
                             "无线连接码率从 ${declared?.let { VideoClarity.describe(it) } ?: "不声明"} " +
-                                "钳到 $cap（2.4GHz 热点撑不住更高；自适应档位 ${wirelessPrefs.videoBitrateStep + 1}/${BITRATE_STEPS.size}）",
+                                "钳到 $cap（2.4GHz 热点撑不住更高；自适应档位 ${stepIndex + 1}/${WirelessBitratePolicy.STEPS.size}）",
                         )
                     }
                     DisplaySettings(
@@ -872,7 +908,7 @@ class WirelessController(
             return blocked(kind, WirelessNotice.StartFailed(FOREGROUND_FAILED), AutoHold.FOREGROUND_UNAVAILABLE)
         }
 
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         val directGroup = wirelessPrefs.usesWifiDirect
         val current = Attempt(
             ++attemptCounter, kind, config, adapter, identity.host, bluetoothTrigger, reconnect, resumeWiredAfter, directGroup,
@@ -880,6 +916,7 @@ class WirelessController(
         attempt = current
         displayPaused = false
         stallBurstCount = 0
+        lastSeenAudioPacketAt = 0L
         if (reconnect != null) triggers.commitDial(reconnect.address, SystemClock.elapsedRealtime())
         inputTarget = current
         Log.i(
@@ -943,7 +980,7 @@ class WirelessController(
             Log.i(TAG, "点过停止，不自动开始；手机蓝牙重新连上车机时再拨（$why）")
             return
         }
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         Log.i(TAG, "显示二维码等待扫码（$why）")
         begin(Kind.MANUAL)
         if (!allowDial || attempt == null) return
@@ -1079,7 +1116,7 @@ class WirelessController(
         if (adapterName == null) {
             Log.i(TAG, "读不到这台手机的蓝牙名，改用${if (savedName != null) "配对时记下的名字" else "蓝牙地址"}（$why）")
         }
-        cancelAutoRetry()
+        cancelRecoveryRetry()
         val target = ReconnectTarget(address, name)
         if (uiOpening || !surfaceUi(why)) {
             Log.i(TAG, "车机主动拨手机（${MacText.mask(address)}）：$why")
@@ -1169,11 +1206,29 @@ class WirelessController(
         )
     }
 
-    private fun cancelAutoRetry() {
-        val retry = autoRetry ?: return
-        handler.removeCallbacks(retry)
-        autoRetry = null
-        autoRetryPending = false
+    /** 取消排队的音视频自愈重连；autoRetryPending 如实反映是否还有自动重试在等待（前台服务通知栏读取）。 */
+    private fun cancelRecoveryRetry() {
+        recoveryRetry?.let { handler.removeCallbacks(it) }
+        recoveryRetry = null
+        autoRetryPending = silentRetry != null
+    }
+
+    /** 排一次「异常自愈回连」：任务句柄受管，执行前过纯函数门禁，回连不抢占其他连接。 */
+    private fun scheduleRecoveryRetry(address: String, delayMs: Long, why: String) {
+        cancelRecoveryRetry()
+        val retry = Runnable {
+            recoveryRetry = null
+            autoRetryPending = silentRetry != null
+            if (!WirelessRetryBackoff.canRunRecovery(attempt != null, userStopped, wirelessPrefs.wiredOnly, wiredActive())) {
+                Log.i(TAG, "排队的恢复重连已被条件拦截，不再执行（$why）")
+                return@Runnable
+            }
+            Log.i(TAG, "开始恢复重连（$why，不抢占已有连接）")
+            beginReconnect(address, why, preemptWired = false)
+        }
+        recoveryRetry = retry
+        autoRetryPending = true
+        handler.postDelayed(retry, delayMs)
     }
 
     private fun setAutoHold(hold: AutoHold?) {
@@ -1258,8 +1313,23 @@ class WirelessController(
         /** 投屏开始过。 */
         var projected = false
 
-        /** 已经拿到手机的元数据能力应答（514），不用再重试。 */
-        var metadataGranted = false
+        /** 已收到手机的元数据能力应答（514）：只说明应答到了，不代表元数据流已通，不能因此停重试（ISS-08/11）。 */
+        var metadataCapabilityReceived = false
+
+        /** 已收到真实 515/517 元数据：只有它为 true 才停止 514 周期补查。 */
+        var metadataStreamAlive = false
+        var metadataNavCapability: Boolean? = null
+        var metadataReadyAtMs = 0L
+        var metadataPortAnnouncedAtMs: Long? = null
+        var metadataTcpConnectedAtMs: Long? = null
+        var metadataLastFrameAtMs: Long? = null
+        var metadataLastKickAtMs: Long? = null
+        var lastMetadata514SentAtMs = 0L
+        var metadataRequestsSent = 0
+        var metadataWatchdog: Runnable? = null
+
+        /** 手机在 518 里上报的断开标记：true=用户主动断开，false=非用户异常断开，null=未收到/未知。 */
+        var lastUserDisconnect: Boolean? = null
 
         /** 这次连的手机的蓝牙地址：主动回连时是拨的那台，扫码时手机经蓝牙连上来才知道；投屏开始后记进「连成功过的手机」。 */
         var phoneAddress: String? = reconnect?.address
@@ -1410,8 +1480,8 @@ class WirelessController(
             // 投屏开始了才算连成功：记下这台手机，之后「自动连接手机」就会拨它。
             is SessionEvent.VideoStarted -> {
                 current.projected = true
-                // 投屏开始 = 音频通道也通了：清掉「音频不通」的连击，重连间隔回到第一档。
-                audioDeadStreak = 0
+                peerDisconnectStreak = 0
+                // 不在 VideoStarted 清 audioDeadStreak：此处只代表画面开始，音频是否恢复交给 1s 看门狗按真实音频包判定。
                 current.phoneAddress?.let { address ->
                     if (wirelessPrefs.rememberPhone(address, phoneName(address))) {
                         Log.i(TAG, "记下连成功的手机（${MacText.mask(address)}），之后会自动连它")
@@ -1431,16 +1501,31 @@ class WirelessController(
             // HiCar 元数据：加密连上后先查一次能力，手机之后才会推 515（曲目/进度）。
             is SessionEvent.DeviceSessionReady -> requestHiCarMetadata(current)
             is SessionEvent.MetadataCapability -> {
-                current.metadataGranted = true
+                current.metadataCapabilityReceived = true
+                current.metadataNavCapability = HicarMetadataPolicy.parseNavCapability(event.json)
+                LogRecorder.event("无线 #${current.id}：收到 514 能力应答 nav=${current.metadataNavCapability}，继续等真实 515/517")
                 (app as? OpenHcApp)?.hicarMedia?.onCapability(event.json)
             }
             is SessionEvent.MediaMetadata -> {
-                current.metadataGranted = true
+                markMetadataStreamAlive(current, "515")
                 (app as? OpenHcApp)?.hicarMedia?.onMetadata(event.json)
             }
             is SessionEvent.NavigationMetadata -> {
-                current.metadataGranted = true
+                markMetadataStreamAlive(current, "517")
                 (app as? OpenHcApp)?.hicarMedia?.onNavigation(event.json)
+            }
+            is SessionEvent.PeerDisconnectMarker -> {
+                current.lastUserDisconnect = event.isUserDisconnect
+                Log.i(TAG, "无线 #${current.id}：手机发来断开原因标记 isUserDisconnect=${event.isUserDisconnect}")
+                LogRecorder.event("无线 #${current.id}：518 isUserDisconnect=${event.isUserDisconnect}")
+            }
+            is SessionEvent.MetadataPortAnnounced -> {
+                current.metadataPortAnnouncedAtMs = SystemClock.elapsedRealtime()
+                LogRecorder.event("无线 #${current.id}：收到 cmdId=5 元数据端口 ${event.port}")
+            }
+            is SessionEvent.MetadataChannelState -> {
+                current.metadataTcpConnectedAtMs = if (event.connected) SystemClock.elapsedRealtime() else null
+                LogRecorder.event("无线 #${current.id}：元数据 TCP connected=${event.connected} port=${event.port} ${event.detail.take(60)}")
             }
             is SessionEvent.NavigationFocus -> (app as? OpenHcApp)?.hicarMedia?.onNavigationFocus(event.json)
             is SessionEvent.MessageMetadata -> (app as? OpenHcApp)?.hicarMetadataPrompt?.onMessage(event.json) { bytes ->
@@ -1456,29 +1541,85 @@ class WirelessController(
     /**
      * 查询 HiCar 可开放的元数据类型（dataType 514，module 1）。手机之后才会推 515（曲目/进度）和 517（导航）。
      *
-     * 刚加密完就发时手机有时还不接（实测第一发没有应答），隔 2s、5s 再补发；之后每 15s 继续补发直到手机应答
-     * （重连后手机 HiCar 的元数据服务可能晚很久才就绪，之前只发 3 次就放弃，导致重连后仪表一直不显示媒体）。
+     * 前三次 0/2/5s 节奏；收到能力应答后若还没真实 515/517 数据，降为每 30s 低频补查而不是提前停发；
+     * 未收到能力应答则每 15s 补查。另跑「cmdId=5 / 元数据 TCP / 首帧」看门狗，卡住超阈值时诊断并补发一轮。
      */
-    private fun requestHiCarMetadata(current: Attempt) = requestHiCarMetadata(current, 0)
-
-    private fun metadataRequestDelayMs(step: Int): Long = when (step) {
-        0 -> 0L
-        1 -> 2_000L
-        2 -> 5_000L
-        else -> 15_000L
+    private fun requestHiCarMetadata(current: Attempt) {
+        current.metadataReadyAtMs = SystemClock.elapsedRealtime()
+        scheduleMetadataStep(current, step = 0, delayMs = HicarMetadataPolicy.delayMs(0))
+        scheduleMetadataWatchdog(current)
     }
 
-    private fun requestHiCarMetadata(current: Attempt, step: Int) {
-        if (step >= HICAR_METADATA_MAX_ATTEMPTS) return
+    private fun scheduleMetadataStep(current: Attempt, step: Int, delayMs: Long) {
         handler.postDelayed({
-            if (current.metadataGranted || current.finished || current !== attempt) return@postDelayed
-            val request = hicarMetadataRequest(current.host.fullModel)
-            for (module in HICAR_METADATA_MODULES) {
-                Log.i(TAG, "无线 #${current.id}：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次），原文=${String(request, Charsets.UTF_8)}")
-                current.runner.submit { current.bridge.sendDeviceData(module, HICAR_TYPE_METADATA_ABILITY, request) }
+            if (current !== attempt || current.finished || current.tearingDown || current.metadataStreamAlive) return@postDelayed
+            val now = SystemClock.elapsedRealtime()
+            if (now - current.lastMetadata514SentAtMs >= HicarMetadataPolicy.MIN_SEND_GAP_MS) {
+                sendMetadata514(current)
             }
-            requestHiCarMetadata(current, step + 1)
-        }, metadataRequestDelayMs(step))
+            val next = HicarMetadataPolicy.nextDelayAfterStep(step, current.metadataCapabilityReceived, current.metadataStreamAlive)
+            if (next != null) {
+                scheduleMetadataStep(current, step + 1, next)
+            } else if (!current.metadataStreamAlive) {
+                Log.i(TAG, "无线 #${current.id}：514 补查已达上限 ${HicarMetadataPolicy.MAX_ATTEMPTS} 次，转入被动等待手机推送")
+            }
+        }, delayMs)
+    }
+
+    private fun sendMetadata514(current: Attempt) {
+        current.lastMetadata514SentAtMs = SystemClock.elapsedRealtime()
+        current.metadataRequestsSent++
+        val request = HicarMetadataPolicy.requestPayload(current.host.fullModel)
+        for (module in HicarMetadataPolicy.MODULES) {
+            Log.i(
+                TAG,
+                "无线 #${current.id}：请求 HiCar 元数据能力（module=$module type=${HicarMetadataPolicy.TYPE_METADATA_ABILITY}，" +
+                    "第 ${current.metadataRequestsSent} 次，已收能力=${current.metadataCapabilityReceived}，数据流=${current.metadataStreamAlive}）",
+            )
+            current.runner.submit { current.bridge.sendDeviceData(module, HicarMetadataPolicy.TYPE_METADATA_ABILITY, request) }
+        }
+        LogRecorder.event("无线 #${current.id}：发出 514 第 ${current.metadataRequestsSent} 次（已收能力=${current.metadataCapabilityReceived}，数据流=${current.metadataStreamAlive}）")
+    }
+
+    private fun scheduleMetadataWatchdog(current: Attempt) {
+        val watch = object : Runnable {
+            override fun run() {
+                if (current !== attempt || current.finished || current.tearingDown || current.metadataStreamAlive) return
+                val now = SystemClock.elapsedRealtime()
+                val reason = HicarMetadataPolicy.watchdogKickReason(
+                    nowMs = now,
+                    readyAtMs = current.metadataReadyAtMs,
+                    portAnnouncedAtMs = current.metadataPortAnnouncedAtMs,
+                    tcpConnectedAtMs = current.metadataTcpConnectedAtMs,
+                    lastFrameAtMs = current.metadataLastFrameAtMs,
+                    streamAlive = current.metadataStreamAlive,
+                    lastKickAtMs = current.metadataLastKickAtMs,
+                )
+                if (reason != null) {
+                    current.metadataLastKickAtMs = now
+                    val scene = "已收514应答=${current.metadataCapabilityReceived}(nav=${current.metadataNavCapability})，" +
+                        "端口通告时刻=${current.metadataPortAnnouncedAtMs}，TCP连接时刻=${current.metadataTcpConnectedAtMs}，" +
+                        "最近帧时刻=${current.metadataLastFrameAtMs}，已发514=${current.metadataRequestsSent} 次"
+                    Log.w(TAG, "无线 #${current.id} 元数据看门狗：$reason；现场：$scene；补发一轮 514 尝试唤醒")
+                    LogRecorder.event("无线 #${current.id} 元数据看门狗触发：$reason；$scene")
+                    if (now - current.lastMetadata514SentAtMs >= HicarMetadataPolicy.MIN_SEND_GAP_MS) {
+                        sendMetadata514(current)
+                    }
+                }
+                handler.postDelayed(this, METADATA_WATCHDOG_CHECK_MS)
+            }
+        }
+        current.metadataWatchdog = watch
+        handler.postDelayed(watch, METADATA_WATCHDOG_CHECK_MS)
+    }
+
+    private fun markMetadataStreamAlive(current: Attempt, source: String) {
+        current.metadataLastFrameAtMs = SystemClock.elapsedRealtime()
+        if (!current.metadataStreamAlive) {
+            current.metadataStreamAlive = true
+            Log.i(TAG, "无线 #${current.id}：收到首条真实元数据流（$source），停止 514 周期补查")
+            LogRecorder.event("无线 #${current.id}：首条 $source 到达，元数据流已就绪")
+        }
     }
 
     private fun prepareDecoder(current: Attempt, video: VideoParameters) {
@@ -1531,26 +1672,36 @@ class WirelessController(
         }
     }
 
-    /** 按顺序收尾，见类注释。可重复调用。 */
+    /**
+     * 非阻塞两段式收尾（只在调度线程调用）：先立即置位 tearingDown 并切 UI 到「正在停止」，
+     * 再把可能阻塞数秒的 SocketRunner.close / AudioTrack / 解码器 / 平台资源释放放到串行收尾后台线程，最后回调度线程 maybeFinish。
+     * 解决原先 runner.close() 最长两段 stopGrace（约 6 秒）把「停止」「切有线」堵在调度队列里的问题。
+     */
     private fun teardown(current: Attempt) {
         if (current.tearingDown) return
         current.tearingDown = true
+        current.metadataWatchdog?.let { handler.removeCallbacks(it) }
+        current.metadataWatchdog = null
         current.inputReady = false
-        // 连接结束：仪表盘上由本应用投放的导航卡片要撤掉，不能一直停在最后一次的状态。
         (app as? OpenHcApp)?.hicarMedia?.onConnectionEnded()
         MediaKeys.gone(current.keys)
-        // 1. 协议层：会话按顺序收尾（TEARDOWN、关蓝牙、拆 WiFi 网络）；已经结束时立即返回，否则最多阻塞几秒。
-        current.runner.close()
-        // 2. 声音、麦克风、解码器：执行器已经停了，不会再有回调。
-        current.audio.close()
-        current.mic.close()
-        current.sink.target = null
-        current.videoDecoder?.close()
-        current.videoDecoder = null
-        mutableDecoder.value = null
-        // 3. 平台资源兜底：正常收尾时会话已经逐个关过，这里什么都不剩；执行器意外退出时靠这一步撤掉服务记录、拆 WiFi 网络。
-        current.executor.closeAll()
-        maybeFinish(current)
+        apply(WirelessSignal.StopRequested)
+        teardownExecutor.execute {
+            // 1. 协议层：按顺序收尾（TEARDOWN、关蓝牙、拆 WiFi 网络），超时由 SocketRunner 自行强杀 socket。
+            current.runner.close()
+            // 2. 声音、麦克风、解码器：执行器停了之后关，不再与播放/解码回调并发。
+            current.audio.close()
+            current.mic.close()
+            current.sink.target = null
+            current.videoDecoder?.close()
+            current.videoDecoder = null
+            // 3. 平台资源兜底：正常收尾时已为空；执行器意外退出时撤服务记录、拆 WiFi 网络。
+            current.executor.closeAll()
+            handler.post {
+                mutableDecoder.value = null
+                maybeFinish(current)
+            }
+        }
     }
 
     /**
@@ -1561,8 +1712,12 @@ class WirelessController(
     private fun onAudioChannelSuspect(current: Attempt, consecutive: Int) {
         if (consecutive < AUDIO_DEAD_THRESHOLD || current.tearingDown) return
         Log.w(TAG, "连续 $consecutive 个音频会话手机都没有应答 SETUP，音频通道多半已坏：结束本次连接并重连")
-        current.stopReason = StopReason.AUDIO_DEAD
-        handler.post { teardown(current) }
+        handler.post {
+            if (!current.tearingDown) {
+                current.stopReason = StopReason.AUDIO_DEAD
+                teardown(current)
+            }
+        }
     }
 
     private fun maybeFinish(current: Attempt) {
@@ -1595,24 +1750,26 @@ class WirelessController(
             beginReconnect(pending.address, pending.why, preemptWired = true)
             return
         }
-        // 掉流/音频不通重连：等上一次收尾完再拨同一台手机（不看「自动连接手机」开关，避免用户等不到画面）。
+        // 掉流/音频不通重连：进受管 recoveryRetry（不看「自动连接手机」开关以免用户在等画面，但必须尊重停止/切有线，且不抢占）。
         if (current.stopReason == StopReason.VIDEO_STALL || current.stopReason == StopReason.AUDIO_DEAD) {
             val address = current.phoneAddress
             if (address != null) {
-                var delay = STALL_RETRY_DELAY_MS
-                val why: String
                 if (current.stopReason == StopReason.VIDEO_STALL) {
-                    why = "视频中断后重连"
+                    val why = "视频中断后重连"
+                    Log.i(TAG, "$why：${STALL_RETRY_DELAY_MS / 1000} 秒后尝试回连 ${MacText.mask(address)}")
+                    scheduleRecoveryRetry(address, STALL_RETRY_DELAY_MS, why)
                 } else {
-                    // 音频不通的手机多半是 HiCar 服务半死（重连也未必好）：连击越多等越久，别每几秒就断一次地耗着。
                     audioDeadStreak++
-                    delay = AUDIO_DEAD_RETRY_DELAYS[minOf(audioDeadStreak, AUDIO_DEAD_RETRY_DELAYS.size) - 1]
-                    why = "音频不通后重连（连续第 $audioDeadStreak 次，等 ${(delay / 1000).coerceAtLeast(1)} 秒）"
+                    val delay = WirelessRetryBackoff.audioDeadRetryDelayMs(audioDeadStreak)
+                    if (delay == null) {
+                        Log.w(TAG, "音频重连连续第 $audioDeadStreak 次仍不通，停止本轮自动自愈以免反复打断（车主可手动重连）")
+                        audioDeadStreak = 0
+                    } else {
+                        val why = "音频不通后重连（连续第 $audioDeadStreak 次，等 ${delay / 1000} 秒）"
+                        Log.i(TAG, "$why：${MacText.mask(address)}")
+                        scheduleRecoveryRetry(address, delay, why)
+                    }
                 }
-                Log.i(TAG, "$why：${MacText.mask(address)}")
-                handler.postDelayed({
-                    if (attempt == null) reconnectPhone(address, why)
-                }, delay)
             }
         }
         // 热点跟着连接走：连接结束就关、复查车机 WiFi（见 [syncHotspotStandby]）。不再自动回到等待。
@@ -1628,23 +1785,44 @@ class WirelessController(
             return
         }
         refreshIdleStatus("上一次连接结束")
-        // 用户点「停止」：回到二维码页等扫码，但不自动重连（重连要等车主点「开始连接」或扫码）。
+        // 用户点「停止」：回到二维码页等扫码，但短时间无进展的频繁启停不立刻重建 RFCOMM 监听（ISS-05）。
         if (current.stopReason == StopReason.USER) {
             cancelSilentRetry()
-            cancelAutoRetry()
+            cancelRecoveryRetry()
+            val now = SystemClock.elapsedRealtime()
+            val hasProgress = current.phoneSeen || current.projected
             Log.i(TAG, "用户停止：回到二维码页，不自动重连")
             if (attempt == null && uiVisible() && !wirelessPrefs.wiredOnly) {
-                begin(Kind.MANUAL)
-                // begin 会清掉这个标记，这里恢复：停在二维码页，之后不再自动拨。
-                userStopped = true
+                if (StartStopPolicy.shouldRebuildQrAfterUserStop(now, current.startedAt, hasProgress)) {
+                    begin(Kind.MANUAL)
+                    // begin 会清掉这个标记，这里恢复：停在二维码页，之后不再自动拨。
+                    userStopped = true
+                } else {
+                    Log.i(TAG, "距上次建连不足 ${StartStopPolicy.MIN_MANUAL_RESTART_MS / 1000} 秒且无连接进展，停在空闲页防启停循环")
+                }
             }
             return
         }
-        // 手机端主动断开（手机上结束投屏）：和用户点停止一样，回到二维码页等扫码，不自动重连。
+        // 手机端 PEER_TEARDOWN：按 518 isUserDisconnect 区分用户主动断开与非用户异常断开（ISS-07）。
         if (peerStopped(current)) {
+            if (!WirelessRetryBackoff.peerTeardownSuppressesReconnect(current.lastUserDisconnect)) {
+                val address = current.phoneAddress
+                peerDisconnectStreak++
+                val delay = if (address != null) WirelessRetryBackoff.peerDisconnectDelayMs(peerDisconnectStreak) else null
+                if (address != null && delay != null && !userStopped && !wirelessPrefs.wiredOnly) {
+                    val why = "手机非用户断开后自动回连（第 $peerDisconnectStreak 次）"
+                    Log.i(TAG, "$why：${delay / 1000} 秒后尝试退避回连 ${MacText.mask(address)}（isUserDisconnect=${current.lastUserDisconnect}）")
+                    LogRecorder.event("无线 #${current.id}：非用户 PEER_TEARDOWN（isUserDisconnect=${current.lastUserDisconnect}），${delay / 1000}s 后回连")
+                    scheduleRecoveryRetry(address, delay, why)
+                    refreshIdleStatus("等待非用户断开自动回连")
+                    return
+                }
+                Log.i(TAG, "非用户断开不再直接重连（地址=${address != null}，次数=$peerDisconnectStreak），退回二维码等待")
+                peerDisconnectStreak = 0
+            }
             cancelSilentRetry()
-            cancelAutoRetry()
-            Log.i(TAG, "手机端主动断开：回到二维码页，不自动重连")
+            cancelRecoveryRetry()
+            Log.i(TAG, "手机端主动断开（isUserDisconnect=${current.lastUserDisconnect}）：回到二维码页，不自动重连")
             if (attempt == null && uiVisible() && !wirelessPrefs.wiredOnly) {
                 begin(Kind.MANUAL)
                 // begin 会清掉这个标记，这里恢复：停在二维码页，之后不再自动拨。
@@ -1671,14 +1849,14 @@ class WirelessController(
     private fun beginWaitingAfterSilent() {
         if (attempt != null || userStopped) return
         if (!uiVisible()) {
-            silentRetryDelayMs = (silentRetryDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
+            silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
             scheduleSilentRetry()
             return
         }
         Log.i(TAG, "自动回连没连上手机，显示二维码等待扫码")
         begin(Kind.MANUAL)
         if (attempt == null) {
-            silentRetryDelayMs = (silentRetryDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
+            silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
             scheduleSilentRetry()
         }
     }
@@ -1716,12 +1894,13 @@ class WirelessController(
                 beginReconnect(last, "静默重试", preemptWired = false, uiOpening = true)
                 if (attempt == null) {
                     // 这次还是没拨成（读不到设备名等）：退避后再试，不提示失败。
-                    silentRetryDelayMs = (silentRetryDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
+                    silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
                     scheduleSilentRetry()
                 }
             }
         }
         silentRetry = retry
+        autoRetryPending = true
         handler.postDelayed(retry, delay)
     }
 
@@ -1729,6 +1908,7 @@ class WirelessController(
     private fun cancelSilentRetry() {
         silentRetry?.let { handler.removeCallbacks(it) }
         silentRetry = null
+        autoRetryPending = recoveryRetry != null
     }
 
     // ---------------------------------------------------------------- 前台服务
@@ -1817,11 +1997,6 @@ class WirelessController(
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */
         const val RECONNECT_COOLDOWN_MS = 60_000L
 
-        /** 自动回连没连上手机后，静默重试的起始间隔；失败时翻倍（见 beginWaitingAfterSilent），最长 [SILENT_RETRY_MAX_MS]。
-         *  起始从 10 秒缩短到 4 秒：蓝牙 SDP 拨不通多是手机端 HiCar 服务还没就绪，几秒后往往就绪了（实测一台手机
-         *  连续失败 40~60 轮、每轮白等 10 秒以上才回连上）。 */
-        const val SILENT_RETRY_MIN_MS = 4_000L
-        const val SILENT_RETRY_MAX_MS = 60_000L
 
         /** 车机主动回连时界面不在前台：带到前台后等这么久再拨（界面一般 1 秒内出来；出不来也照拨）。 */
         const val SURFACE_WAIT_MS = 1_500L
@@ -1845,30 +2020,21 @@ class WirelessController(
         /**
          * 无线连接向手机声明的码率上限（bit/s）：2.4GHz 热点的实际吞吐撑不住「高/最高」的 12/15 Mbps，
          * 突发帧在链路和解码入口排队，上屏延迟 200-400ms。钳到最高档换滑动跟手。
-         * 自适应后实际钳制值按 [BITRATE_STEPS] 的档位取（最高档 5M）。
+         * 自适应后实际钳制值按 [WirelessBitratePolicy.STEPS] 的档位取（最高档 5M）。
          */
         const val WIRELESS_MAX_BITRATE = 5_000_000
 
         const val FOREGROUND_FAILED = "前台服务启动失败"
 
-        /** HiCar 应用元数据：514 查询能力。实测 module 1 会回 514 应答（MEDIA=true），手机随后推 515。 */
-        const val HICAR_TYPE_METADATA_ABILITY = 514
-        val HICAR_METADATA_MODULES = longArrayOf(1L)
 
         /** HiCar 前后台切换（dataType 532）：回到投屏画面时请手机把 HiCar 切回前台。 */
         const val HICAR_TYPE_PROJECT_ACTION = 532
         val PROJECT_ACTION_FOREGROUND = "{\"ProjectAction\":{\"Background\":false}}".toByteArray(Charsets.UTF_8)
 
-        /** 514 查询的重试节奏（毫秒）：连上后立即发一次，手机没接就隔 2s、5s 再补。 */
-        /** 元数据能力请求最多发多少次（0/2/5s 三次，之后每 15s 一次，约 9 分钟）。 */
-        const val HICAR_METADATA_MAX_ATTEMPTS = 40
 
         /** 消息元数据（隐私授权弹窗）的 dataType，车机回 MessageDataResp 时用同一个类型与 module。 */
         private const val HICAR_TYPE_MESSAGE_METADATA = 531
 
-        /** 514 请求正文：RequestCaller 为 8 位车型编号；isRequestAllAudio=true 请求播控中心全部音频元数据（HarmonyOS 5.0+）。 */
-        internal fun hicarMetadataRequest(modelId: String): ByteArray =
-            """{"RequestAAData":7,"RequestCaller":"$modelId","isRequestAllAudio":true}""".toByteArray(Charsets.UTF_8)
 
         /** 临时排查开关：把会话诊断事件也写成 Info 日志（这台 Flyme 关了 D 级日志）。查完改回 false。 */
         private const val LOG_SESSION_DIAGNOSTICS = true

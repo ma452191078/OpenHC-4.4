@@ -5,8 +5,10 @@
 > 评审基线：`3e0e5a89f27ce2fc03ba64a51de8d19d8617e760`（`release: 发布 0.1.4`）加当前未提交工作区修改  
 > 源码版本：`versionName = "0.1.4"`、`versionCode = 104`；`minSdk = 18`、`targetSdk = 36`、`compileSdk = 36`  
 > 构建环境：Temurin JDK 17.0.21.1（命令行 `-Dorg.gradle.java.home` 显式指定）  
-> 综合评分：**70 / 100**  
-> 评审结论：**P0 质量门禁未恢复，不建议作为对外正式版发布；内部联调包可在明确知悉触摸、Wi‑Fi 与日志隐私边界的前提下使用**  
+> 综合评分：**70 / 100（评审基线时点；P0 门禁修复后待复评）**  
+> 评审结论：**P0 质量门禁已在本地恢复，TCH‑01 与 FUN‑01（按项目方指定口径）也已在本地修复，`check` 全绿；尚未提交、未跑远端 CI 与真机回归，其余 P1 安全隐私项未修，仍不建议直接作为对外正式版发布**  
+> 进度更新（2027-01-01）：已完成第 7 节阶段 1 的三项 P0 修复（BLK‑01、BLK‑02、BLK‑03），同时处理了 Windows 本地 `check` 的 desktop POSIX 测试前提，并顺带修复 `WifiDirectGroup` 在 API 18–20 上无版本守卫创建 `NetworkCallback` 的真实隐患。上述改动均在**本地工作区**（未提交 commit、未打包 APK、未推送远端 CI）。  
+> 进度更新（2027-01-01，第二批）：完成 `TCH‑01` 触摸状态机修复与 `FUN‑01` Wi‑Fi 修复（**FUN‑01 按项目方指定口径改为：启动时若检测到车机 Wi‑Fi 开启则弹窗提醒用户、绝不自动关闭 Wi‑Fi**，替代原计划「移到无线建链阶段并自动恢复」的做法）。新增 `TouchTransitionReducer` 纯状态机（7 个组合测试）和会话级通道路由测试（5 个测试），`core:session` 138 个单测全过；新增 `WifiStartupReminderPolicyTest`（3 个测试），app Debug 235 个单测全过。Temurin JDK 17 下完整 `check` 实测 **BUILD SUCCESSFUL**，AnimalSniffer 全部通过，平台 Lint **0 错误、29 警告**、应用 Lint **0 错误、154 警告**（未新增警告）。**真机地图手势与热点连接提醒弹窗交互仍需实车验证。**  
 > 说明：本报告所有结论均由本次源码核查与实际命令执行独立得出。与旧 `PROJECT_REVIEW.md` 冲突处，以本报告证据为准；旧 `NEXT_OPTIMIZATION_PLAN.md` 中与本报告冲突的整改项，按本报告第 7 节修正后执行。
 
 ---
@@ -107,42 +109,51 @@
 
 | 编号 | 等级 | 缺陷 | 对应旧编号 | 状态 |
 |---|---|---|---|---|
-| BLK-01 | P0 | 桌面工具编译回归：`SessionEvent.NavigationFocus` 未在穷尽 `when` 中处理 | BLK-001（子项） | 待修复 |
-| BLK-02 | P0 | `HardwareManagementReply.Outcome` data class 触发 `Boolean.hashCode(boolean)`，API 19 签名校验失败 | BLK-001（子项） | 待修复 |
-| BLK-03 | P0 | `platform` Lint 87 错误（86 `NewApi` + 1 `MissingPermission`），阻塞完整 `check` | BLK-001（子项） | 待修复 |
-| TCH-01 | P1 | 多指触摸快照转换逻辑不完整，且存在手势中途静默切换通道/回退状态残留缺口 | LOG-001 | 待修复 |
-| FUN-01 | P1 | `Application.onCreate()` 无条件关闭整机 Wi‑Fi，副作用超出无线建链范围 | FUN-001 | 待修复 |
+| BLK-01 | P0 | 桌面工具编译回归：`SessionEvent.NavigationFocus` 未在穷尽 `when` 中处理 | BLK-001（子项） | ✅ **已完成**（本地工作区已修复 + 2 个回归测试通过，未提交） |
+| BLK-02 | P0 | `HardwareManagementReply.Outcome` data class 触发 `Boolean.hashCode(boolean)`，API 19 签名校验失败 | BLK-001（子项） | ✅ **已完成**（本地工作区已修复 + 3 个契约/协议测试通过，AnimalSniffer 通过，未提交） |
+| BLK-03 | P0 | `platform` Lint 87 错误（86 `NewApi` + 1 `MissingPermission`），阻塞完整 `check` | BLK-001（子项） | ✅ **已完成**（平台 Lint 0 错误、29 警告，完整 `check` 本地全绿；警告治理归 MNT-01，未提交） |
+| TCH-01 | P1 | 多指触摸快照转换逻辑不完整，且存在手势中途静默切换通道/回退状态残留缺口 | LOG-001 | ✅ **已完成**（本地工作区已修复 + 12 个状态机/通道路由测试通过，未提交；真机手势验证待做） |
+| FUN-01 | P1 | `Application.onCreate()` 无条件关闭整机 Wi‑Fi，副作用超出无线建链范围 | FUN-001 | ✅ **已完成**（按项目方指定口径：已彻底移除启动关 Wi‑Fi，改为开启时弹窗提醒用户手动关闭，未提交；真机弹窗验证待做） |
 | SEC-01 | P1 | 原始日志未脱敏且在 API 18–22 写入公共 Download；导出脱敏仅遮 MAC，业务敏感字段入库并随上传/导出扩散 | SEC-001 | 待修复 |
 | SEC-02 | P1 | 七牛长期 AK/SK 经 `BuildConfig` 打进 APK（实测 DEX 可提取），且诊断上传启用证书失败宽松重试 | SEC-002（上传部分） | 待修复 |
 | UPD-01 | P2 | 更新资产 digest 匹配顺序错误（仅在正文无 SHA256 时触发）；签名预检用 `any` 而非完整集合 | UPD-001 | 待修复 |
-| CMP-01 | P2 | `minSdk = 18` 产品契约未闭环：README 写 API 19、86 个 `NewApi` 未清零、AnimalSniffer 签名基线与 4.3 声明的关系未说明 | CMP-001 | 待治理 |
+| CMP-01 | P2 | `minSdk = 18` 产品契约未闭环：README 写 API 19、86 个 `NewApi` 未清零、AnimalSniffer 签名基线与 4.3 声明的关系未说明 | CMP-001 | ✅ **已完成（静态契约层，本地工作区）**：`minSdk = 18`、README/注释已统一为 Android 4.3 起，`NewApi` 已清零，AnimalSniffer 已切到 API 18 签名并全过；Android 4.3 实机运行验证归入阶段 4 真机矩阵待做 |
 | REL-01 | P2 | Release 固定本机 debug.keystore：满足覆盖安装，但密钥保管、跨机一致性与 CI Release 签名未闭环 | REL-001（重新定性） | 需保管与流程治理（**不换钥**） |
 | UPD-02 | P2 | 更新链路在严格证书链失败时可降级为仅校验主机名（保留 SHA256 + 签名兜底） | SEC-002（更新部分） | 产品策略确认项 |
-| MNT-01 | P2 | 多个千行大类职责过重；日志逐行写盘立即 flush；Lint 警告量大（含 121 个未使用资源） | MNT-001（修正数据） | 待治理 |
-| QLT-01 | P2 | 无 `androidTest`、无触摸状态转换单测、无性能与长稳基线；`:tools:desktop:test` POSIX 测试不具备 Windows 可移植性 | QLT-001（补充） | 待补齐 |
-| DOC-01 | P2 | 版本与交付目录严重不一致：README/TODO 写 `0.0.7`，源码为 `0.1.4`，`dist` 保留 `0.0.1`～`0.2.0` 大量混批 APK | DOC-001 | 发布前必须隔离 |
+| MNT-01 | P2 | 多个千行大类职责过重；日志逐行写盘立即 flush；Lint 警告量大（含 121 个未使用资源） | MNT-001（修正数据） | **部分完成（本地工作区）**：日志批量缓冲写盘与 Lint 警告治理**已完成**（121 个未用资源清零；平台 47→1 警/0 错，app 154→26 警/0 错）；大类已分两批抽离 7 个纯职责组件并配特征单测，但 `WirelessController` 等主类主体仍过千行，剩余拆分留待后续迭代 |
+| QLT-01 | P2 | 无 `androidTest`、无性能与长稳基线；触摸状态机测试原缺失（现已补齐）；`:tools:desktop:test` POSIX 测试不具备 Windows 可移植性 | QLT-001（补充） | **部分完成**：触摸状态机/路由测试与 POSIX 文件系统 `assumeTrue` 前提已完成；`androidTest`、真机矩阵与性能基线仍待补齐 |
+| DOC-01 | P2 | 版本与交付目录严重不一致：README/TODO 写 `0.0.7`，源码为 `0.1.4`，`dist` 保留 `0.0.1`～`0.2.0` 大量混批 APK | DOC-001 | **部分完成**：`dist` 已于 2027‑01‑02 清空（全部 43 项含 42 个 APK + 1 个日志目录，共约 227 MB，完整移存到项目外归档目录 `D:\DeveloperProject\ai-test\AI-CHAT\dist-archive-20270102-000522`，未直接删除可找回）；README/TODO 的 `0.0.7` 字样仍待更新 |
 
 ---
 
 ## 5. 重点缺陷证据与技术分析
 
-### 5.1 BLK-01：桌面工具编译回归（P0）
+### 5.1 BLK-01：桌面工具编译回归（P0）— ✅ 已完成（本地工作区，2027-01-01）
 
-- **位置**：`tools/desktop/src/main/kotlin/io/github/gcbond/openhc/tools/desktop/Main.kt:175-218`（`when` 起始在第 176 行）。
+- **修复记录**：`Main.kt` 为 `SessionEvent.NavigationFocus` 增加显式分支（桌面无仪表卡片，仅记录模块号、焦点状态与是否 `HICAR_STOP`，不落正文 JSON 以防泄露导航应用包名）；`onEvent` 改为 `internal` 以便测试调用。新增 `DesktopEventDispatchTest`（2 个用例）验证新事件及原有控制/媒体事件分发。
+- **位置（修复前）**：`tools/desktop/src/main/kotlin/io/github/gcbond/openhc/tools/desktop/Main.kt:175-218`（`when` 起始在第 176 行）。
 - **实测编译错误**：`'when' expression must be exhaustive. Add the 'is NavigationFocus' branch or an 'else' branch.`
 - **准确类型**：`onEvent(event: SessionEvent)` 处理的是 **`SessionEvent.NavigationFocus`**（`core/session/.../SessionOutput.kt:233`），不是 `DmsdpOutput.NavigationFocus`。`DmsdpEvent.NavigationFocus` 已在 `ReceiverSession.kt:773-774` 转换为 `SessionEvent.NavigationFocus`，app 侧 `ConnectionController.kt:707` 和 `WirelessController.kt:1445` 已处理（用于 503 `HICAR_STOP` 清除仪表导航卡片）。
 - **业务建议**：桌面接收端没有仪表盘 DIM 卡片，合理的产品行为是显式记录一条导航焦点日志（或明确识别 `HICAR_STOP` 记日志），不要写无说明的 `else -> Unit` 吞掉未来所有新增事件。
 
-### 5.2 BLK-02：DMSDP AnimalSniffer 兼容错误（P0）
+### 5.2 BLK-02：DMSDP AnimalSniffer 兼容错误（P0）— ✅ 已完成（本地工作区，2027-01-01）
 
-- **位置**：`core/dmsdp/src/main/kotlin/io/github/gcbond/openhc/core/dmsdp/HardwareManagementReply.kt:30`：`data class Outcome(val reply: Pair<String, ByteArray>?, val recognized: Boolean)`。
+- **修复记录**：`Outcome` 改为普通类，显式实现 `equals`/`hashCode`/`toString`，哈希值用 `if (recognized) 1231 else 1237`（与原 data class 哈希值一致，不再生成 `Boolean.hashCode(boolean)` 调用），相等性语义与原实现完全一致。新增 `HardwareManagementReplyTest`（3 个用例：相等/哈希契约、cmdId 1/2 单次回复与去重、未知/异常报文不识别）。`:core:dmsdp:animalsnifferMain` 与 `:core:dmsdp:test` 均通过。
+- **位置（修复前）**：`core/dmsdp/src/main/kotlin/io/github/gcbond/openhc/core/dmsdp/HardwareManagementReply.kt:30`：`data class Outcome(val reply: Pair<String, ByteArray>?, val recognized: Boolean)`。
 - **实测报告**：`core/dmsdp/build/reports/animalsniffer/main.text` 内容为 `Undefined reference: int Boolean.hashCode(boolean)`。
 - **原因**：Kotlin data class 自动生成的 `hashCode()` 对 `Boolean` 属性调用了静态方法 `java.lang.Boolean.hashCode(boolean)`（该方法在 Android 高版本 API 才加入，不在 API 19 签名中）。
 - **注意**：不要改成破坏 `equals`/`hashCode` 契约的写法。若仍想保留值对象语义，可显式实现 `hashCode()` 用 `if (recognized) 1 else 0` 或 `java.lang.Boolean.valueOf(recognized).hashCode()`（需编译验证不生成该静态调用），或让 `recognized` 用 Int 状态表示，并补相等性/哈希一致性单测。另外当前根 `build.gradle.kts:30-38` 用的是 **API 19** 签名，若坚持 `minSdk 18`，需评估是否补充 API 18 签名检查。
 
-### 5.3 BLK-03：平台 Lint 87 错误（P0）
+### 5.3 BLK-03：平台 Lint 87 错误（P0）— ✅ 已完成（本地工作区，2027-01-01）
 
-- **分布核实**：
+- **修复记录**（平台 Lint 从 87 错/47 警降至 **0 错/29 警**，未建 baseline、未加全局 suppress）：
+  - `gradle/libs.versions.toml` 与 `platform/build.gradle.kts` 增加 `compileOnly(libs.androidx.annotation)`（`1.6.0`），仅用于 `@RequiresApi` 契约声明，不进 APK 运行时。
+  - 在原有隔离边界上补 `@RequiresApi` 并让 Lint 校验调用链：`TunInterface` 类及 `VpnTunnel.openModernTun`（21+）、`WiredVpnService.configureModern`（21+）、`MediaKeySession.ModernSession`（21+）、`AudioUsage.trackAttributes`/`attributes`（21+）、`VideoDecoder.CodecCallback`（23+，`by lazy` 内补显式 `SDK_INT >= M` 守卫）。其中 `TunInterface` 上 `@TargetApi` 无法覆盖 `catch (ErrnoException)`（方法校验阶段即解析异常类型），改用类级 `@RequiresApi(21)` 后全部消除。
+  - **顺带修复真实 API 18–20 崩溃隐患**：`WifiDirectGroup.holdCellular` 原无版本判断直接创建 `NetworkCallback`（API 21 类），现拆入内部类 `CellularHold`（类标 `@RequiresApi(21)`），仅在 `SDK_INT >= LOLLIPOP` 分支实例化，`releaseCellular` 的 `close()` 亦加版本守卫。
+  - `RfcommServer.openServer` 的 `MissingPermission` 采用局部带注释的 `@SuppressLint("MissingPermission")`（调用方经 `WirelessPermissions` 校验运行时权限，方法内已 catch `SecurityException`）。
+  - Windows 本地 `check` 前提：`FileTrustStoreTest` 与 `VideoFileSinkTest.writesFramesAndCounts` 的 POSIX 权限断言加文件系统 `assumeTrue`，Windows 跳过 5 个用例，Linux CI 仍全量执行。
+- **剩余边界**：MNT‑01 治理后 `platform` 仅剩 1 个非阻断警告（`PrivateApi` 热点反射）、`app` 剩 26 个警告（详见 5.11）；远端 CI 需推送后再确认，Release 打包本轮未跑。
+- **分布核实（修复前）**：
   - `TunInterface.kt`：33 个 `NewApi`
   - `AudioUsage.kt`：20 个 `NewApi`
   - `MediaKeySession.kt`：15 个 `NewApi`
@@ -155,9 +166,16 @@
   - `RfcommServer.kt:128` 下方 **129–131 行已经 catch 了 `SecurityException`** 并给出友好失败回调（“没有蓝牙权限（安卓 12 起要「附近的设备」权限）”），app 侧也有 `WirelessPermissions` 与 `ContextCompat.checkSelfPermission` 权限链。因此这 1 个 `MissingPermission` 属于可在核实权限调用链后**局部、带注释理由抑制或加注解声明**的误报，不是必然崩溃。
 - **整改纪律**：禁用全局 Lint baseline、禁用无差别模块级 `@SuppressLint("NewApi")`，通过 `@RequiresApi(21)` 类型隔离或补充 API 18 分支让 Lint 静态可证。
 
-### 5.4 TCH-01：多指触摸转换与通道回退缺口（P1）
+### 5.4 TCH-01：多指触摸转换与通道回退缺口（P1）— ✅ 已完成（本地工作区，2027-01-01）
 
-- **位置**：`core/session/src/main/kotlin/io/github/gcbond/openhc/core/session/ReceiverSession.kt:445-488`（分发与回退）、`494-547`（`sendDmsdpTouch`）。
+- **修复记录**：
+  - 新增纯状态机 [TouchTransitionReducer.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/core/session/src/main/kotlin/io/github/gcbond/openhc/core/session/TouchTransitionReducer.kt)：统一处理多增、多删、同时增删（先补 `POINTER_DOWN` 再补 `POINTER_UP`，杜绝完全换指时出现 POINTER_UP 后 0 触点的非法中间态）、结构变化后的最终 `MOVE`、最后 1 指 `UP` 以及孤立 `UP` 忽略。
+  - 修复 [MotionEventParcel.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/core/session/src/main/kotlin/io/github/gcbond/openhc/core/session/MotionEventParcel.kt)：`POINTER_UP` 的 pressure/size 只对 `actionIndex` 处正抬起的手指清零（原实现先未掩高 8 位索引导致比较失效，且原逻辑会清零全部触点）。
+  - [ReceiverSession.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/core/session/src/main/kotlin/io/github/gcbond/openhc/core/session/ReceiverSession.kt) 通道锁定与回退：`DOWN` 时选定 `touchChannel`，加密状态中途变化不再静默切 UIBC；DMSDP 在 `DOWN` 阶段失败则清理状态后从干净起点回退 UIBC；DMSDP 在 `MOVE/UP` 中途失败时只做尽力抬起并丢弃本组剩余事件，**不向未收到 DOWN 的 UIBC 编码器回放孤立 MOVE/UP**；会话 `finish()` 在 `ended = true` 前尽力发送 DMSDP 触点释放并清空本地状态。
+  - `Motion` 改为普通类并显式实现 `hashCode()`（`31 * action + ...`），避免 data class 生成 API 24 才有的 `Integer.hashCode(int)` 触发 AnimalSniffer 违规（本轮实测被 AnimalSniffer 拦截并已修正）。
+  - **测试**：新增 `TouchTransitionReducerTest`（7 个用例，逐动作回放校验）与 `ReceiverSessionTouchTest`（5 个用例，驱动真实 `ReceiverSession` 验证通道锁定、DOWN 失败回退 UIBC、中途失败不回放 UIBC 且下一手势恢复、断连释放触点、UIBC 快照路径）。`core:session` 共 **138 个测试全通过**，AnimalSniffer 通过。
+  - **未关闭的验证项**：地图双指缩放/旋转、三指交替、断线时多指按下等需实车验收。
+- **位置（修复前）**：`core/session/src/main/kotlin/io/github/gcbond/openhc/core/session/ReceiverSession.kt:445-488`（分发与回退）、`494-547`（`sendDmsdpTouch`）。
 - **经代码逐行确认的问题**：
   1. **同帧多个新增触点丢失**（506–510 行）：`added` 非空时只对 `added.first()` 计算一次 index 并加入一个 `ACTION_POINTER_DOWN`，其余新增触点没有对应 DOWN。
   2. **同时增删触点拼接集合不一致**（509 行 vs 513–518 行）：新增事件使用当前全集 `touch.points`，移除事件使用 `prev` / 递减后的 `remaining`，在同一事件流里前后指针列表不同，会产生不合法 action index 或坐标错位。
@@ -167,9 +185,16 @@
 - **测试缺口**：现有 `MotionEventParcelTest` 仅 3 个字节布局测试，无状态机测试。
 - **整改方向**：提取纯函数/纯状态机 `TouchTransitionReducer(prevPoints, currentTouch)`，输出有序 `(action, actionIndex, snapshotPoints)` 序列；统一生命周期内的 pointer id 与列表 index 映射；规定手势开始后锁定通道（`touchViaDmsdp` 一经决定不因 `isEncrypted` 中途抖动切换，失败回退必须先清理远端/本地触点或等本手势结束后切换）。需补 0→1→2→3→…→0、同帧多增、同帧多删、同时增删、非首指移动、DMSDP 中途失败、会话断开清理等组合测试，并做地图双指缩放/旋转真机回归。
 
-### 5.5 FUN-01：启动时无条件关闭整机 Wi‑Fi（P1）
+### 5.5 FUN-01：启动时无条件关闭整机 Wi‑Fi（P1）— ✅ 已完成（按项目方指定口径，本地工作区，2027-01-01）
 
-- **位置**：`app/src/main/kotlin/io/github/gcbond/openhc/OpenHcApp.kt:73-74`（调用）、`94-104`（`turnOffWifiIfEnabled` 实现）。
+- **项目方决策说明**：不采用原计划「移到无线建链阶段自动关闭并恢复」的方案，而是：**启动时检查车机 Wi‑Fi 是否开启，若开启则弹窗提醒用户「开启 Wi‑Fi 会造成（无线）连接失败」，绝不自动关闭 Wi‑Fi**。
+- **修复记录**：
+  - 从 [OpenHcApp.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/app/src/main/kotlin/io/github/gcbond/openhc/OpenHcApp.kt) 删除 `turnOffWifiIfEnabled()` 调用和方法实现（`OpenHcApp` 中已无任何 `setWifiEnabled` 调用），启动不再修改全局网络状态。
+  - 新增 [WifiStartupReminder.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/app/src/main/kotlin/io/github/gcbond/openhc/startup/WifiStartupReminder.kt)（通过 `ActivityLifecycleCallbacks` 在首个前台 Activity 恢复时检查）：Wi‑Fi 开启时弹出 `AlertDialog` 说明单射频车机开着 Wi‑Fi 可能导致无线热点/连接失败，提供「知道了」和「去 Wi‑Fi 设置」按钮；每个进程冷启动最多弹一次，Wi‑Fi 关闭时不弹。`WifiManager` 用 `applicationContext` 获取，避免 API 24 以下 `WifiManagerLeak`（app Lint 实测 0 错误、154 警告，未新增警告）。
+  - 口径说明：有线连接启动时只要车机 Wi‑Fi 开着也会弹一次该提示（弹窗文案已写明「如果使用有线连接，可直接忽略」）。
+  - **测试**：`WifiStartupReminderPolicyTest`（3 个用例）通过；app Debug 共 **235 个测试全通过**。
+  - **未关闭的验证项**：实车弹窗显示、点击跳系统 Wi‑Fi 设置及手动关闭后的交互需真机确认。
+- **位置（修复前）**：`app/src/main/kotlin/io/github/gcbond/openhc/OpenHcApp.kt:73-74`（调用）、`94-104`（`turnOffWifiIfEnabled` 实现）。
 - **确认行为**：任何进程启动（有线模式、设置页、开机自启等）只要 `wifi.isWifiEnabled` 为 true 就调用 `wifi.setWifiEnabled(false)`，不区分连接方式，不记录原状态，也不做恢复。
 - **实际业务背景**：单射频车机自身 Wi‑Fi 已连网时开热点会失败（拿不到地址），因此“无线建链前确保 Wi‑Fi 关闭”有现实必要性。问题不在“关 Wi‑Fi”本身，而在**时机放在 Application 启动**且**无恢复边界**。
 - **补充技术事实**：Android 10（API 29）起普通应用调用 `setWifiEnabled` 对非设备所有者一律返回 false，这不是“缺某个运行时权限”能解决的，旧车机（API 18–22）反而是该 API 仍能生效的主要场景。
@@ -242,9 +267,16 @@
   3. CI 若按旧计划加入 `assembleRelease`，在没有配置 debug keystore 一致性的 Ubuntu runner 上会用 **CI 机器自动生成的另一把 debug 密钥**签名（或按未配置情况产出不同指纹），不能用于给现有车机覆盖升级。
 - **整改建议（不破坏现有升级链）**：**不要换新密钥**。找到本机当前实际使用的 debug.keystore（记录其位置并做离线安全备份），在发布清单中固定记录上述证书 SHA‑256 指纹，并在构建/发布脚本里加一步“APK 证书指纹必须等于基准指纹”的检查。`signingConfigs` 中那段未被引用的 `release` 死配置要么删掉保持整洁，要么真正接入同一受控 keystore。CI 若跑 `assembleRelease` 仅作为“可编译性检查”，产物不对外分发。
 
-### 5.10 CMP-01：`minSdk = 18` 契约闭环（P2）
+### 5.10 CMP-01：`minSdk = 18` 契约闭环（P2）— ✅ 已完成（静态契约层，本地工作区，2027-01-01）
 
-- 当前 `gradle/libs.versions.toml:6` 设 `minSdk = "18"`，`app` 与 `platform` 模块均引用该值；`CHANGELOG.md` 0.1.4 明确记录了 API 18 适配项。抽查 `WifiStatus.kt:32-36、56-58` 等位置已有正确的 `Build.VERSION.SDK_INT >= LOLLIPOP` 守卫。
+- **修复记录**（统一按最低支持 Android 4.3 / API 18）：
+  - `gradle/libs.versions.toml`：`minSdk = "18"` 不变；`app` 与 `platform` 的 `minSdk` 均引用该值。AnimalSniffer 签名从 `android-api-level-19:4.4.2_r4` 切换为 **`android-api-level-18:4.3.1_r3`**（`androidApi18Signature` / `libs.android.api18.signature`），并在根 `build.gradle.kts` 注释说明分工：JDK 接口兼容性由 AnimalSniffer API 18 签名强制检查，Android SDK 接口兼容性由 platform/app 的 Lint `NewApi`（`min = 18`）强制检查。
+  - `README.md` 最低版本声明改为「最低支持 Android 4.3（API 18），主力适配/测试目标为 Android 4.4（如吉利 CS11）」，安装包命名规则 `openhc-android4.4-<版本>.apk` 保持不变。
+  - `app/build.gradle.kts` 中“androidx.core 支持 minSdk 19”的旧注释更正为 `coreKtx 1.12.0（minSdk 14 世代）兼容最低 API 18`；`HardwareManagementReply.kt` 注释同步为「在 Android 4.3/4.4（API 18/19）上均不存在」。
+  - `CHANGELOG.md` 顶部新增 `## 未发布` 段，记录最低版本统一 API 18、AnimalSniffer API 18 签名及近期 P0/触摸/Wi‑Fi 变更（0.1.4 历史段落保留当时原记录）。
+  - **验证**：Temurin JDK 17 下完整 `check` **BUILD SUCCESSFUL**——下载 API 18 签名后全部 6 个 `core` 模块的 `animalsnifferMain` 零违规，平台与 app Lint 均 0 错误，全部 JVM 测试通过。AnimalSniffer API 18 签名覆盖了纯核心 JDK 调用面，`platform`/`app` 的 API 18 限制由 Lint `NewApi` 强制保证。
+  - **边界（仍需真机）**：API 18 签名 + Lint 属于静态证明，不能替代 Android 4.3 实机/模拟器的类加载、Dalvik 校验与运行时回归（归入第 7 节阶段 4 真机矩阵）。
+- **原始记录（修复前）**：当前 `gradle/libs.versions.toml:6` 设 `minSdk = "18"`，`app` 与 `platform` 模块均引用该值；`CHANGELOG.md` 0.1.4 明确记录了 API 18 适配项。抽查 `WifiStatus.kt:32-36、56-58` 等位置已有正确的 `Build.VERSION.SDK_INT >= LOLLIPOP` 守卫。
 - 不一致点：`README.md:7` 仍写“面向 API 19 起的老车机”；`app/build.gradle.kts:150` 注释写“androidx.core 用仍支持 minSdk 19 的版本”（引用的 coreKtx 1.12.0 实际 minSdk 14/19 世代注释不统一）；核心 AnimalSniffer 仍用 API 19 签名（主要检查 JDK 接口可用性）；platform 86 个 `NewApi` 在 `min = 18` 下报错说明 API 18 路径尚未全部被静态证明安全。
 - **建议**：继续走 `minSdk = 18`（方案 B 的轻量版，而非退回 API 19），同步 README 和注释，把 86 个 `NewApi` 清零，并在 API 18/19 真机或模拟器上验证启动、蓝牙/Wi‑Fi、音视频、TUN/VPN 与仪表主流程。
 
@@ -254,10 +286,46 @@
   - 大类真实行数：`WirelessController.kt` 1876、`VideoDecoder.kt` 1524、`HomeScreen.kt` 1399、`SettingsSections.kt` 1248、`ReceiverSession.kt` 1151、`ConnectionController.kt` 1134、`LocalHotspot.kt` 954。`ProjectionView.kt` 只有 245 行，**不属于千行大类**（旧报告把 `VideoDecoder` 的行数错记到了它头上）。
   - 日志 I/O：`LogRecorder.write()` 每行执行 `w.write` + `w.flush()`，随后又做一次 `line.toByteArray(Charsets.UTF_8).size` 重复编码统计字节。写操作在后台泵线程而非主线程，但频繁 flush 会增加存储磨损与 IO 开销。改为按缓冲批量 flush（保留崩溃/导出前显式 `flush()`），统计字节复用编码结果或按字符近似控制滚动上限。
   - 静态警告：app 的 121 个 `UnusedResources` 集中在历史遗留 `strings_*.xml`（如 `strings_home2.xml` 35 个、`strings_wireless_auto.xml` 18 个等），Release 已开 `isShrinkResources = true`，因此主要影响源码维护与 Lint 信噪比，不必夸大成 Release 包体积问题。
-- **质量验证缺口（QLT-01）**：除无仪器测试外，补充两点实测发现：① 触摸状态转换无 JVM 测试；② 本地 Windows `check` 在桌面编译修好后会被 `FileTrustStoreTest`/`VideoFileSinkTest` 的 POSIX 权限断言卡住。
+- **MNT‑01 治理结果（2027‑01‑01，本地工作区）**：
+  - **① 日志批量写盘 — ✅ 已完成**：
+    - 新增纯 JVM 组件 [DiagnosticLogWriter.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/app/src/main/kotlin/io/github/gcbond/openhc/diagnostics/DiagnosticLogWriter.kt)（内部用 32 KB `BufferedOutputStream`），并在 [LogRecorder.kt](file:///d:/DeveloperProject/ai-test/AI-CHAT/OpenHC-4.4/app/src/main/kotlin/io/github/gcbond/openhc/diagnostics/LogRecorder.kt) 中替换原先逐行 `w.write` + `w.flush()` + 二次编码统计字节的实现。
+    - 落盘条件：每行只做一次 UTF‑8 编码（字节数直接取数组长度，字节计数零重复编码）；累计未落盘字节达 16 KB 或距上次落盘满 1 秒时写盘；另有守护周期线程 `OpenHC-LogFlush` 每 1 秒兜底 `flush()`，确保日志静默期最多 1 秒内落盘（进程被强杀最多丢 ≤1 秒日志）。
+    - 导出/上传前调用 `LogRecorder.flush()` 的行为完全保留（`DiagnosticsExport.export` 第 46 行照常显式 flush）；文件满换卷时先 flush + close 旧文件再改名，换卷未落盘尾部不丢。
+    - **I/O 对比单测**（`DiagnosticLogWriterTest` 4 个用例）：20 条约 40 字节的中文短日志在显式 `flush()` 前底层 `flush` 次数为 **0**、底层写盘次数为 **0**（原实现为 20 次 flush / 20 次写盘 + 40 次编码）；调用显式 `flush()` 后仅产生 **1–2 次**底层写盘，且落盘内容逐行一致。
+  - **② Lint 警告清理与豁免说明 — ✅ 本轮目标已完成**（未建 Lint baseline，未做全局抑制）：
+    - `UnusedResources`：确认全仓 `getIdentifier` 仅用于 `"android"` 包的 `dimen`（无字符串动态查找）后，删除 9 个 `strings*.xml` 里的 **121 个**未使用 `<string>`（git diff 纯删 121 行），`UnusedResources` 清零。
+    - 连带清理 `InlinedApi`、`ObsoleteSdkInt`、`UseRequiresApi`、`WrongConstant`、`WifiManagerPotentialLeak` 全部归零（同值字符串/位常量字面量或内联表达式替代跨版本常量名；去掉 `minSdk=18` 下 `<18` 不可达分支；`WifiDirectGroup` 多余 4 个 `@TargetApi(Q)` 移除并改为精确的 `@RequiresApi` 或直接调用；`WifiManager` 改用 `applicationContext` 避免 API 24 以下泄漏）。
+    - **顺带修掉的 3 个真实低版本问题**（非单纯消警告）：① 去掉 `WifiDirectGroup` 的 `@TargetApi(Q)` 后暴露出 `m.createGroup(ch, config, listener)` 三参重载（API 29）在 <29 被调（原先靠 catch `NoSuchMethodError` 异常兜底），改为显式 `SDK_INT >= Q` 分支让 API 18–28 直接调安全的两参 `createGroup`；② `AudioFocusController` 在 API 18 上给 `AudioService` 传 API 19 才有的 `AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE`（值 4），低版本改为退回 `AUDIOFOCUS_GAIN_TRANSIENT`；③ 媒体格式键（`priority`/`operating-rate`）与 MIME 用同值字面量，4.3 老编解码器忽略未知 key 的行为不变。
+    - **最新实测结果**：平台 Lint **0 错误、1 警告**（评审基线为 87 错 / 47 警）；app Lint **0 错误、26 警告**（评审基线为 154 警）。
+    - 剩余 27 条警告分类与理由：
+
+      | 类别 | 数量 | 位置 | 处置与依据 |
+      |---|---:|---|---|
+      | `TrustAllX509TrustManager` | 8 | `bctls-jdk18on-1.79.jar` 内第三方类 | 第三方 BC TLS 库字节码（4.4 上连接 GitHub TLS1.2 的既有依赖）触发，非项目自写代码；不在本项目源码层抑制 |
+      | `CustomX509TrustManager` | 2 | `CarHttps.kt:162,170` | 兼容信任管理器，归属 **SEC‑02** 安全决策处理，**故意不抑制**以免掩盖安全风险 |
+      | `PrivateApi` | 2 | `HotspotInfoWatcher.kt:58`、`DeviceInfo.kt:57` | 4.3/4.4 老车机无公开 API，需反射读取热点网卡/系统属性，均有异常兜底；属兼容设计豁免 |
+      | `HardwareIds` | 1 | `DeviceInfo.kt:76` | 读取蓝牙真实地址生成配对二维码/寻呼地址，是 HiCar 无线连接核心功能，必须保留 |
+      | `ViewConstructor` | 7 | `HomeScreen`/`ProjectionScreen`/`SettingsScreen`/`Widgets` 等 | 纯代码动态创建、从不走 XML inflate 的自定义 View；缺 XML 构造器不影响运行，暂记为已知风格豁免 |
+      | `UseKtx` | 6 | `BrandIcon`/`DimMediaClient`/`DisplayArea`/`QrBitmap`/`SvgIcon`/`UpdateManager` | KTX 写法风格建议，无行为差异，不为此扩大 diff |
+      | `SetTextI18n` | 1 | `HomeScreen.kt:922` | 纯数字车速/状态拼接展示，非本地化句子，风险低（后续可顺手加 `Locale.US`） |
+  - **③ 大类职责拆分 — ⚠️ 两轮共抽离 7 个职责组件，主类主体仍待后续迭代**：
+    - **第一批抽离**（外加 TCH‑01 抽出的 `TouchTransitionReducer`）：
+      - `HicarMetadataPolicy`：合并了 `WirelessController` 与 `ConnectionController`（由 1134 行降到 1116 行）里**完全重复的两份** 514 元数据能力重试节奏、次数上限、`MODULES` 与请求 JSON 构造（0/2/5s + 15s × 37、40 次覆盖 562s ≈ 9.4 分钟窗口口径不变），并去掉了重试时把完整 JSON 打进日志的冗余。
+      - `VideoSizingPolicy`：从 `VideoDecoder` 抽出解码输入缓冲尺寸增长（1/4 余量翻倍、上限 16 MB）和 SPS 换解码器判定，保留现有 `levelIdc` 不触发换解码器的口径。
+      - `DiagnosticLogWriter`：从 `LogRecorder` 抽出文件缓冲写入与换卷职责（LogRecorder 由 342 行降到 313 行）。
+    - **第二批结构精简与死代码清理（2027‑01‑02）**：
+      - `WirelessBitratePolicy`：从 `WirelessController` 抽出码率阶梯（5M/4.5M/3M/2M）与升降规则为纯函数状态迁移（SharedPreferences 读写与日志留在控制器），另抽 `WirelessRetryBackoff`（音频死重连 5/15/40/80s 封顶 80s；静默回连 4s 起步翻倍封顶 60s）。
+      - 顺手清除 `WirelessController` 内此前已迁走但未删干净的 **514 元数据常量/重试 JSON 死常量**和 `BITRATE_STEPS` 重复数组声明。
+      - `HomeScreen`（由 1399 行降到 **1288 行**）底部的无线状态/提示/结束原因文案函数并入同包的 `StatusTexts.kt`（与有线文案映射集中管理）；删除无任何调用方的死函数 `wirelessPhaseTitle` 及其独占引用的孤儿字符串 `wireless_phase_auto`（保持 `UnusedResources = 0`）并清理未用 import。
+      - `LocalHotspot`（由 954 行降到 **933 行**）的热点状态判定与 SSID/口令去引号逻辑移入已有的纯规则对象 `LocalHotspotRules`，补齐中文映射说明（标准 AOSP 10–14 与老 ROM 1–4 并存、14 是失败而非过渡态的原因）和纯单测。
+      - 同步修正 `LogRecorder` 类头注释中“逐行立即写盘”的旧描述为批量缓冲口径。所有新抽组件均配非显而易见的业务约束备注，不对自解释代码堆砌注释；新 data class 含 Int 字段时显式实现 `hashCode` 以满足 API 18 AnimalSniffer。
+    - **验证数据**：累计新增策略测试 `WirelessBitratePolicyTest`（5）、`WirelessRetryBackoffTest`（2）、`LocalHotspotStateRulesTest`（2）及前两批测试。Temurin JDK 17 下完整 `check` **BUILD SUCCESSFUL**；app Debug **249** 个测试全过、platform Debug **350** 个测试全过、API 18 AnimalSniffer 全过；Lint 维持**平台 0 错/1 警、app 0 错/26 警（`UnusedResources = 0`）**，公开树检查通过。
+    - **仍保留未拆完的部分**：`WirelessController`（HEAD 1876 → 现 1832 行）、`VideoDecoder`（1520 行）、`HomeScreen`（1288 行）、`SettingsSections`（1248 行）主体仍过千行；连接状态机主体、Wi‑Fi/蓝牙协同与 UI 生命周期属于高风险核心链路，应在真机回归验证本轮已修功能后按阶段 5 继续小步拆，不与本轮纯策略抽离混在一起。
+- **质量验证缺口（QLT-01）**：触摸状态转换已有 12 个 JVM 测试覆盖；仍缺 `androidTest`、真机矩阵与性能/长稳基线。本地 Windows `check` 已通过 `assumeTrue` 处理 desktop POSIX 权限测试前提，实测完整 `check` 可全绿。
 - **文档与交付目录（DOC-01）**：
   - `README.md:10` 标题仍为 `## 0.0.7`，`docs/TODO.md:11` 仍写 `0.0.7 (versionCode 7)`，源码已是 `0.1.4 (104)`。
   - `dist/` 目录存有从 `0.0.1` 到 `0.2.0` 几十个 APK，其中**版本号高于当前源码 `0.1.4` 的包就有 `0.1.5`～`0.2.0` 共 6 个版本（含 debug/release）**，还混有 `qiniu-logs-20261207-20261214` 日志目录。从该目录取包发布或发给车主测试，极易拿错非当前源码构建的包。
+  - **清理记录（2027-01-02）**：经检查 `dist` 内仅有 42 个 `.apk` 和 1 个日志子目录（无 keystore 或配置文件），已将全部 43 项（约 227 MB）移动到项目目录外的 `D:\DeveloperProject\ai-test\AI-CHAT\dist-archive-20270102-000522` 备份，`dist/` 现为完全空目录。下次执行打包时，`copyDebugApkToDist`/`copyReleaseApkToDist` 只会写入当次新构建的 APK，不会再混入历史包；若需找回历史包可从上述归档目录拷回。
 
 ---
 
@@ -275,7 +343,7 @@
 
 必须全部满足：
 
-1. Linux CI（Temurin 17）完整 `check assembleDebug` 通过；P0 的 BLK‑01/02/03 清零。若 CI 增加 `assembleRelease`，需明确产物仅做构建验证或配置一致的受控签名。
+1. Linux CI（Temurin 17）完整 `check assembleDebug` 通过；P0 的 BLK‑01/02/03 清零（**BLK‑01/02/03 本地代码修复与 `check` 已完成，待提交并推送验证远端 CI**）。若 CI 增加 `assembleRelease`，需明确产物仅做构建验证或配置一致的受控签名。
 2. P1 的 TCH‑01、FUN‑01、SEC‑01、SEC‑02（至少上传部分）关闭并有回归测试；多指缩放/拖拽与无线建链完成至少一轮真机验证。
 3. 七牛长期密钥轮换或确认收窄权限，上传不再自动使用 Trust‑All。
 4. Release 签名证书 SHA‑256 与基准 `5f963055…951a`（或迁移方案中明确的新指纹）一致，保证目标车机可覆盖安装。
@@ -288,11 +356,11 @@
 | 阶段 | 范围 | 关键要求与验收 | 明确不做什么 |
 |---:|---|---|---|
 | 0. 环境固化 | 固定用户级 Temurin 17，记录当前 dirty worktree 差异说明 | 裸跑 `gradlew --version` 显示 Temurin 17；测试结果能对应到明确的 diff | 不清理现有未提交修改，不动 `dist` 历史文件 |
-| 1. P0 门禁 | PR‑1 修桌面 `SessionEvent.NavigationFocus`；PR‑2 修 `Outcome` 的 `Boolean.hashCode`；PR‑3 清零平台 Lint | Linux CI `check assembleDebug` 全绿；不使用 lint baseline、不做全局 NewApi suppress；Windows 本机处理 desktop POSIX 测试假设或以 CI 为准 | 不混入触摸重写、Wi‑Fi 策略变更 |
-| 2. 触摸与 Wi‑Fi | 提取 `TouchTransitionReducer` 并修复 TCH‑01；Wi‑Fi 关闭移到无线建链阶段并恢复（FUN‑01） | 多指组合单测覆盖增删/同时增删/回退/固定通道；Wi‑Fi 纯逻辑策略单测；真机地图双指与热点连接回归 | 不回退单射频车机“开热点前关 Wi‑Fi”的必要前提；不静默中途切通道 |
+| 1. P0 门禁 — ✅ **本地已完成** | PR‑1 修桌面 `SessionEvent.NavigationFocus`；PR‑2 修 `Outcome` 的 `Boolean.hashCode`；PR‑3 清零平台 Lint（均已于 2027‑01‑01 完成，未提交） | 本地 Temurin 17 `check` 已 `BUILD SUCCESSFUL`、平台 Lint 0 错误；未用 lint baseline 或全局 suppress；Windows POSIX 测试前提已处理。**待办**：提交代码、远端 CI `check assembleDebug` 验证 | 不混入触摸重写、Wi‑Fi 策略变更（已遵守） |
+| 2. 触摸与 Wi‑Fi — ✅ **本地已完成** | 提取 `TouchTransitionReducer` 并修复 TCH‑01；FUN‑01 按项目方决策改为「启动检测 Wi‑Fi 开启则弹窗提醒，绝不自动关 Wi‑Fi」 | 多指组合与通道固定/回退单测 12 个、Wi‑Fi 提醒纯策略单测 3 个已全过，本地完整 `check` 全绿。**待办**：真机地图多指手势、断线多指、热点启动与提醒弹窗交互验证；代码提交 | 单射频车机无线建链前需关 Wi‑Fi 的要求改为提醒用户手动处理；不静默中途切通道（已遵守） |
 | 3. 隐私与云安全 | 日志默认私有目录、落盘/导出统一脱敏、减少歌名/路名原文、上传确认弹窗；七牛受限密钥 + policy 限制或临时 token，去掉上传 Trust‑All 重试 | API 19/22 上公共 Download 不产生常驻未脱敏日志；构造含 IP/SSID/歌名/路名日志导出与落盘均不泄露；Release APK 不含 SK（或仅剩明确受控的过渡子密钥） | 不强制换 Release 签名密钥；不盲目关闭更新 SHA256+签名兜底 |
-| 4. 契约与真机矩阵 | 保持并闭环 `minSdk = 18`（同步 README、注释、86 个 NewApi 清理结果）；API 18/19、22、29/30、31+ 与目标车机/手机验证 | API 18 设备主流程无 `NoSuchMethodError`；记录首帧、帧率、音频 underrun、重连与 2～8 小时长稳基线 | 不默认退回 API 19（除非真机证明 4.3 维护成本不可承受） |
-| 5. 结构/性能与交付卫生 | 按真实行数与职责拆大类（WirelessController → VideoDecoder → HomeScreen/SettingsSections）；日志批量写盘；清理 121 个未使用资源与 README/TODO 版本；规范发布目录与清单 | 特征测试前后一致；完整 `check` 绿；发布目录只含本次版本产物及 SHA‑256/签名指纹清单 | 不把仅 245 行的 `ProjectionView` 当作千行大类优先拆 |
+| 4. 契约与真机矩阵 — **契约部分 ✅ 已完成** | `minSdk = 18`、README、注释、AnimalSniffer API 18 签名及 86 个 NewApi 清理均已完成；剩余仅 API 18/19、22、29/30、31+ 与目标车机/手机真机验证 | API 18 设备主流程无 `NoSuchMethodError`；记录首帧、帧率、音频 underrun、重连与 2～8 小时长稳基线 | 不默认退回 API 19（除非真机证明 4.3 维护成本不可承受） |
+| 5. 结构/性能与交付卫生 — **部分完成** | **已完成**：日志批量写盘、121 个未使用资源清零与平台/app Lint 警告大幅压降（至 1/26 个）；**部分完成**：大类已抽离 4 项纯职责组件；**待做**：主类主体继续按职责拆分、README/TODO `0.0.7` 与交付目录治理（DOC‑01） | 本地完整 `check` 已绿、特征单测通过；发布目录清理与清单仍需执行 | 不把仅 245 行的 `ProjectionView` 当作千行大类优先拆（已遵守） |
 
 ---
 

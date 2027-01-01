@@ -76,10 +76,15 @@ internal class WirelessPlatformExecutor(
     private val results: WirelessResults,
     private val onEvent: (WirelessEvent) -> Unit,
     private val log: (String) -> Unit,
+    /** 带 sdpFallback 的拨号工厂（测试用）；为 null 时调 [dialRfcomm]（生产 RfcommClient 对 FE35 直连也自动禁内部 SDP 兜底）。 */
+    private val dialRfcommWithFallback: ((address: String, uuid: UUID, channel: Int?, sdpFallback: Boolean, events: RfcommClient.Events) -> RfcommEndpoint)? = null,
 ) {
     private val lock = Any()
     private val listeners = HashMap<Int, RfcommEndpoint>()
     private val connections = HashMap<Int, RfcommEndpoint>()
+
+    /** 主动拨号（非监听 accept）的 id → 通道类型：用来在切候选前关掉所有旧的主动控制连接。 */
+    private val dialChannels = HashMap<Int, WirelessChannel>()
 
     /** 开着的热点：会话给的 id → 平台的热点。 */
     private val hotspots = HashMap<Int, LocalHotspotHandle>()
@@ -140,6 +145,7 @@ internal class WirelessPlatformExecutor(
             handles = hotspots.values.toList()
             listeners.clear()
             connections.clear()
+            dialChannels.clear()
             hotspots.clear()
         }
         if (endpoints.isNotEmpty() || handles.isNotEmpty()) log("兜底关闭：${endpoints.size} 个蓝牙监听或连接、${handles.size} 个热点")
@@ -201,37 +207,62 @@ internal class WirelessPlatformExecutor(
     }
 
     private fun dial(action: WirelessAction.ConnectRfcomm) {
+        // 主动控制通道严格串行：新候选 start 之前，先把所有旧的主动控制连接从表里摘掉并同步 close。
+        // 摘掉后它们的迟到回调因查不到实例/实例不匹配直接丢弃；认证子通道和监听 accept 的连接不受影响。
+        val stale: List<RfcommEndpoint> = synchronized(lock) {
+            if (closed || action.channel != WirelessChannel.BLUETOOTH_CONTROL) {
+                emptyList()
+            } else {
+                val staleIds = dialChannels.filterValues { it == WirelessChannel.BLUETOOTH_CONTROL }.keys.toList()
+                staleIds.mapNotNull { id ->
+                    dialChannels.remove(id)
+                    connections.remove(id)
+                }
+            }
+        }
+        for (old in stale) old.closeConnection()
+
         val label = action.channel.label
         val how = action.rfcommChannel?.let { "通道 $it" } ?: "按 SDP 查 ${action.uuid}"
         log("$label：车机去连手机（${MacText.mask(action.address)}，$how）")
+        var endpointRef: RfcommEndpoint? = null
         val events = object : RfcommClient.Events {
-            override fun onConnected() = ifConnected(action.id) {
+            override fun onConnected() = ifCurrentDial(action.id, endpointRef) {
                 log("$label：连上手机了")
                 results.onConnected(action.id)
             }
 
-            override fun onConnectFailed(message: String) = ifConnected(action.id) {
+            override fun onConnectFailed(message: String) = ifCurrentDial(action.id, endpointRef) {
                 log("$label：$message")
                 results.onIoError(action.id, message)
             }
 
-            override fun onData(data: ByteArray) = ifConnected(action.id) { results.onData(action.id, data) }
+            override fun onData(data: ByteArray) = ifCurrentDial(action.id, endpointRef) { results.onData(action.id, data) }
 
-            override fun onClosed() = ifConnected(action.id) {
+            override fun onClosed() = ifCurrentDial(action.id, endpointRef) {
                 log("$label：手机关闭了连接")
                 results.onClosed(action.id)
             }
 
-            override fun onConnectionError(message: String) = ifConnected(action.id) {
+            override fun onConnectionError(message: String) = ifCurrentDial(action.id, endpointRef) {
                 log("$label：$message")
                 results.onIoError(action.id, message)
             }
 
-            override fun onNote(message: String) = ifConnected(action.id) { log("$label：$message") }
+            override fun onNote(message: String) = ifCurrentDial(action.id, endpointRef) { log("$label：$message") }
         }
-        val endpoint = dialRfcomm(action.address, action.uuid, action.rfcommChannel, events)
+        val factory = dialRfcommWithFallback
+        val endpoint = if (factory != null) {
+            factory(action.address, action.uuid, action.rfcommChannel, action.sdpFallback, events)
+        } else {
+            dialRfcomm(action.address, action.uuid, action.rfcommChannel, events)
+        }
+        endpointRef = endpoint
         synchronized(lock) {
-            if (!closed) connections[action.id] = endpoint
+            if (!closed) {
+                connections[action.id] = endpoint
+                dialChannels[action.id] = action.channel
+            }
         }
         if (isClosed()) {
             endpoint.closeConnection()
@@ -257,6 +288,7 @@ internal class WirelessPlatformExecutor(
         synchronized(lock) {
             listener = listeners.remove(id)
             connection = connections.remove(id)
+            dialChannels.remove(id)
         }
         listener?.closeListener()
         connection?.closeConnection()
@@ -333,6 +365,15 @@ internal class WirelessPlatformExecutor(
 
     private inline fun ifConnected(id: Int, block: () -> Unit) {
         if (synchronized(lock) { connections.containsKey(id) }) block()
+    }
+
+    /** 主动 dial 的回调只在「该 id 仍指向同一个 endpoint 实例」时生效，代次/旧实例迟到回调一律丢弃。 */
+    private inline fun ifCurrentDial(id: Int, expected: RfcommEndpoint?, block: () -> Unit) {
+        if (expected == null) return
+        synchronized(lock) {
+            if (closed || connections[id] !== expected) return
+            block()
+        }
     }
 
     private inline fun ifHotspot(id: Int, block: () -> Unit) {

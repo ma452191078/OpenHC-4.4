@@ -45,6 +45,9 @@ class LocalHotspotRulesTest {
         m.start(1, 0)
         m.onStarted(500)
         m.stop(1, 10_000)
+        assertNull(m.lastOffAtMillis, "发出关热点指令不等于已关掉，lastOff 要等回执")
+        m.onReleaseResult(10_000, closedByApp = true)
+        assertEquals(10_000L, m.lastOffAtMillis)
         // 关掉 1 秒后就要：推迟到关掉之后 3.5 秒才申请。
         assertEquals(listOf(Deferred(2, gap - 1_000), WakeAt(10_000 + gap)), m.start(2, 11_000))
         assertEquals(10_000 + gap, m.nextWakeAt)
@@ -63,6 +66,7 @@ class LocalHotspotRulesTest {
         m.start(1, 0)
         m.onStarted(500)
         m.stop(1, 10_000)
+        m.onReleaseResult(10_000, closedByApp = true)
         m.start(2, 10_500)
         assertEquals(emptyList(), m.stop(2, 11_000))
         assertEquals(HotspotRequestMachine.Phase.IDLE, m.phase)
@@ -83,6 +87,7 @@ class LocalHotspotRulesTest {
         assertNull(m.nextWakeAt)
         // 回话说开好了：马上关掉，并从这时起算间隔。
         assertEquals(listOf<HotspotEffect>(Release), m.onStarted(1_200))
+        m.onReleaseResult(1_200, closedByApp = true)
         assertFalse(m.busy)
         assertEquals(listOf(Deferred(2, gap - 800), WakeAt(1_200 + gap)), m.start(2, 2_000))
     }
@@ -100,33 +105,37 @@ class LocalHotspotRulesTest {
     }
 
     @Test
-    fun theHotspotTakenAwayBySystemIsReportedAndCountsAsARelease() {
+    fun theHotspotTakenAwayBySystemIsReportedWithoutWritingLastOff() {
         val m = HotspotRequestMachine()
         m.start(1, 0)
         m.onStarted(600)
         assertEquals(listOf<HotspotEffect>(Lost(1)), m.onStopped(30_000))
         assertEquals(HotspotRequestMachine.Phase.IDLE, m.phase)
         assertNull(m.owner)
+        assertNull(m.lastOffAtMillis, "系统收回热点是外部行为，不是本应用关的，不写 lastOff")
         // 之后主人再来关：不是主人了，什么都不做。
         assertEquals(emptyList(), m.stop(1, 30_100))
-        assertEquals(listOf(Deferred(2, gap - 1_000), WakeAt(30_000 + gap)), m.start(2, 31_000))
+        // 不触发 3.5 秒冷却，直接申请。
+        assertEquals(listOf(Request, WakeAt(31_000 + answer)), m.start(2, 31_000))
     }
 
     @Test
-    fun failuresAreReportedOnceAndAlsoKeepTheGap() {
+    fun failuresAreReportedOnceWithoutWritingLastOff() {
         val m = HotspotRequestMachine()
         m.start(1, 0)
         assertEquals(listOf(Failed(1, HotspotFailure.SYSTEM)), m.onFailed(400))
         assertEquals(HotspotRequestMachine.Phase.IDLE, m.phase)
         assertEquals(emptyList(), m.onFailed(450))
-        assertEquals(Deferred(2, gap - 600), m.start(2, 1_000).first())
-        // 申请的调用本身被拒，和系统回失败一样处理。
-        m.onTick(400 + gap)
-        assertEquals(listOf(Failed(2, HotspotFailure.SYSTEM)), m.onRequestRejected(400 + gap))
-        // 开好之前系统就停了：也按失败。
+        assertNull(m.lastOffAtMillis, "申请失败没有关掉热点，不刷新 lastOff")
+        assertEquals(listOf(Request, WakeAt(1_000 + answer)), m.start(2, 1_000))
+        // 申请的调用本身被拒，同样不写 lastOff。
+        assertEquals(listOf(Failed(2, HotspotFailure.SYSTEM)), m.onRequestRejected(1_200))
+        assertNull(m.lastOffAtMillis)
+        // 开好之前系统就停了：也按失败，不写 lastOff。
         val n = HotspotRequestMachine()
         n.start(5, 0)
         assertEquals(listOf(Failed(5, HotspotFailure.SYSTEM)), n.onStopped(100))
+        assertNull(n.lastOffAtMillis)
     }
 
     @Test
@@ -140,6 +149,10 @@ class LocalHotspotRulesTest {
         assertNull(m.nextWakeAt)
         assertEquals(emptyList(), m.onTick(answer + 1_000))
         assertEquals(listOf<HotspotEffect>(Release), m.onStarted(30_000))
+        // 迟到开好的热点若是复用的车主热点（没关成 / 不关），不刷新 lastOff，下一次不用等间隔。
+        m.onReleaseResult(30_000, closedByApp = false)
+        assertNull(m.lastOffAtMillis)
+        assertEquals(listOf(Request, WakeAt(30_100 + answer)), m.start(2, 30_100))
     }
 
     @Test
@@ -168,6 +181,7 @@ class LocalHotspotRulesTest {
         m.start(1, 0)
         m.onStarted(100)
         m.stop(1, 1_000)
+        m.onReleaseResult(1_000, closedByApp = true)
         m.start(2, 1_500)
         assertEquals(HotspotRequestMachine.Phase.GAP, m.phase)
         // 不会正常出现，但万一来了，热点已经开好，直接交给等着的主人。
@@ -218,6 +232,7 @@ class LocalHotspotRulesTest {
         m.start(1, 0)
         m.onStarted(500)
         m.stop(1, 10_000)
+        m.onReleaseResult(10_000, closedByApp = true)
         assertEquals(listOf<HotspotEffect>(WakeAt(10_000 + gap)), m.hold(11_000))
         assertEquals(10_000 + gap, m.nextWakeAt)
         assertEquals(listOf(Request, WakeAt(10_000 + gap + answer)), m.onTick(10_000 + gap))
@@ -225,6 +240,9 @@ class LocalHotspotRulesTest {
         assertEquals(emptyList(), m.unhold(14_000))
         assertEquals(listOf<HotspotEffect>(Release), m.onStarted(15_000))
         assertFalse(m.busy)
+        // 这次没关掉（例如是车主热点或隐藏接口没回话）：保留上次的 lastOff，不污染成 15_000。
+        m.onReleaseResult(15_000, closedByApp = false)
+        assertEquals(10_000L, m.lastOffAtMillis)
     }
 
     @Test
@@ -237,13 +255,14 @@ class LocalHotspotRulesTest {
     }
 
     @Test
-    fun aFailedHeldRequestReportsNothingAndTheNextConnectionTriesAgain() {
+    fun aFailedHeldRequestReportsNothingAndTheNextConnectionTriesAgainWithoutGap() {
         val m = HotspotRequestMachine()
         m.hold(0)
         assertEquals(emptyList(), m.onFailed(1_000))
         assertEquals(HotspotRequestMachine.Phase.IDLE, m.phase)
         assertTrue(m.busy)
-        assertEquals(listOf(Deferred(1, gap - 1_000), WakeAt(1_000 + gap)), m.start(1, 2_000))
+        assertEquals(listOf(Request, WakeAt(2_000 + answer)), m.start(1, 2_000))
+        assertEquals(HotspotRequestMachine.Phase.REQUESTED, m.phase)
     }
 
     @Test
@@ -326,7 +345,11 @@ class LocalHotspotRulesTest {
             LocalHotspotRules.estimateFrequency(HotspotBandHint(WifiBand.GHZ_2, 149)),
         )
         assertEquals(2437 to HotspotFrequencySource.ASSUMED_DEFAULT, LocalHotspotRules.estimateFrequency(null))
-        assertEquals(2437 to HotspotFrequencySource.ASSUMED_DEFAULT, LocalHotspotRules.estimateFrequency(HotspotBandHint(null, 6)))
+        // 频段字段读不到（或 -1 任选）但信道字段读到了：按信道号判频段，信道有效就不推测。
+        assertEquals(2437 to HotspotFrequencySource.CONFIGURED, LocalHotspotRules.estimateFrequency(HotspotBandHint(null, 6)))
+        assertEquals(2462 to HotspotFrequencySource.CONFIGURED, LocalHotspotRules.estimateFrequency(HotspotBandHint(null, 11)))
+        assertEquals(5745 to HotspotFrequencySource.CONFIGURED, LocalHotspotRules.estimateFrequency(HotspotBandHint(null, 149)))
+        assertEquals(2437 to HotspotFrequencySource.ASSUMED_DEFAULT, LocalHotspotRules.estimateFrequency(HotspotBandHint(null, 0)))
         assertFalse(HotspotFrequencySource.ASSUMED_DEFAULT.verified)
         assertTrue(HotspotFrequencySource.CONFIGURED.verified)
     }

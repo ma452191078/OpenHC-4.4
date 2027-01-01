@@ -46,8 +46,8 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         multiDexEnabled = true
         // versionCode = 主版本 × 10000 + 次版本 × 100 + 补丁号。
-        versionCode = 104
-        versionName = "0.1.4"
+        versionCode = 105
+        versionName = "0.1.5"
         // 诊断上传的七牛云收件桶（local.properties，不进仓库）：
         //   openhc.qiniu.accessKey   七牛 Access Key
         //   openhc.qiniu.secretKey   七牛 Secret Key
@@ -147,7 +147,7 @@ dependencies {
     // 应用内更新：安卓 4.4 的平台 TLS 只有 CBC 套件，GitHub 只收 AEAD；用 BC 的纯 Java JSSE 握手。
     implementation(libs.bouncycastle.tls)
 
-    // 4.4 fork：androidx.core 用仍支持 minSdk 19 的版本（见 libs.versions.toml），
+    // 4.4 fork：androidx.core 用仍支持低 minSdk（coreKtx 1.12.0，minSdk 14 世代，兼容最低 API 18）的版本，
     // 只用 ContextCompat/NotificationCompat 这类纯兼容工具，不用 21+ 的 API。
     implementation(libs.androidx.core.ktx)
     // API 21 以下 legacy multidex（bcprov 等依赖超 64k 方法）。

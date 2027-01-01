@@ -115,6 +115,34 @@ internal class UpdateSection(private val context: Context) : LinearLayout(contex
             }
         }
 
+        if (phase == UpdatePhase.READY_TO_INSTALL) {
+            group.row {
+                val line = LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val projectionActive = manager?.projectionActive == true
+                line.addView(
+                    rowTitle(
+                        context,
+                        release?.let { context.getString(R.string.update_available, it.version) }
+                            ?: context.getString(R.string.update_ready_deferred),
+                    ),
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT).apply { weight = 1f },
+                )
+                line.addView(
+                    actionButton(
+                        context,
+                        context.getString(if (projectionActive) R.string.update_install_now_interrupt else R.string.update_install_now),
+                        ActionKind.PRIMARY,
+                    ) {
+                        manager?.installNow()
+                    },
+                )
+                addView(line)
+            }
+        }
+
         if (phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.VERIFYING) {
             group.row {
                 val line = LinearLayout(context).apply {
@@ -198,10 +226,12 @@ internal class UpdateSection(private val context: Context) : LinearLayout(contex
             UpdatePhase.IDLE -> null
             UpdatePhase.CHECKING -> context.getString(R.string.update_checking)
             UpdatePhase.UP_TO_DATE -> context.getString(R.string.update_up_to_date)
-            // 有新版本时下面单独一行说，不再重复。
-            UpdatePhase.AVAILABLE -> null
+            // 平时有新版本下面单独一行说，不再重复；仅本地安装包失效回退时带出提示。
+            UpdatePhase.AVAILABLE -> messageRes?.let { context.getString(it) }
             UpdatePhase.DOWNLOADING -> context.getString(R.string.update_downloading, state.progress)
             UpdatePhase.VERIFYING -> context.getString(R.string.update_verifying)
+            UpdatePhase.READY_TO_INSTALL ->
+                messageRes?.let { context.getString(it) } ?: context.getString(R.string.update_ready_deferred)
             UpdatePhase.INSTALLING -> context.getString(R.string.update_install_started)
             UpdatePhase.FAILED -> messageRes?.let { context.getString(it) }
         }

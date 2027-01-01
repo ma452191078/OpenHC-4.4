@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -123,6 +124,7 @@ internal class VpnTunnel private constructor(
             if (Build.VERSION.SDK_INT >= 21) openModernTun(descriptor) else openLegacyTun(descriptor)
 
         /** 4.4 fork：各实现单独放一个函数，dalvik 校验类时不解析方法体，19 上不会执行到这里。 */
+        @RequiresApi(21)
         private fun openModernTun(descriptor: ParcelFileDescriptor): TunHandle = TunInterface(descriptor)
 
         private fun openLegacyTun(descriptor: ParcelFileDescriptor): TunHandle = TunInterface19(descriptor)

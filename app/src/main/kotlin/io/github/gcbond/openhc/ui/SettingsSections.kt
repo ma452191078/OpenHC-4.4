@@ -108,9 +108,13 @@ internal class PictureGroup(
                 },
                 fpsValues.indexOf(settings.fps),
                 context.getString(R.string.settings_fps_auto, screen.autoFps) + "。" +
-                    context.getString(R.string.settings_fps_hint),
+                    context.getString(R.string.settings_fps_hint) +
+                    (if (settings.fps == 60) "\n" + context.getString(R.string.settings_fps_60_inline_hint) else ""),
             ) { index ->
                 settings.fps = fpsValues[index]
+                if (settings.fps == 60) {
+                    Toast.makeText(context, R.string.settings_fps_60_warning, Toast.LENGTH_LONG).show()
+                }
                 rebuild()
             },
         )

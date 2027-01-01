@@ -239,6 +239,24 @@ sealed class SessionEvent : SessionOutput {
         override fun toString() = "MessageMetadata(module=$module, ${json.take(160)})"
     }
 
+    /**
+     * 手机在 PEER_TEARDOWN 前发来的 type 518 断开原因标记：[isUserDisconnect] 为 true 表示用户主动断开（1），
+     * false 表示非用户原因断开（0），null 表示没带该字段或 JSON 解析失败。
+     */
+    class PeerDisconnectMarker(val isUserDisconnect: Boolean?) : SessionEvent() {
+        override fun toString() = "PeerDisconnectMarker(isUserDisconnect=$isUserDisconnect)"
+    }
+
+    /** 手机经 cmdId=5 通告了元数据独立 TCP 端口（本次会话内换端口会再次上报）。 */
+    class MetadataPortAnnounced(val port: Int) : SessionEvent() {
+        override fun toString() = "MetadataPortAnnounced(port=$port)"
+    }
+
+    /** 元数据独立 TCP 通道的连接状态变化：[connected] 连上/断开，[port] 目标端口，[detail] 简短中文说明。 */
+    class MetadataChannelState(val connected: Boolean, val port: Int, val detail: String) : SessionEvent() {
+        override fun toString() = "MetadataChannelState(connected=$connected, port=$port, $detail)"
+    }
+
     /** 不影响会话继续的信息：各层没处理的消息、被丢弃的数据、被忽略的请求等。[message] 可以直接写日志。 */
     class Diagnostic(val layer: SessionLayer, val message: String) : SessionEvent() {
         override fun toString() = "Diagnostic($layer: $message)"

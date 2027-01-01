@@ -6,22 +6,23 @@ import android.os.Environment
 import android.os.Process
 import android.util.Log
 import java.io.BufferedReader
-import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * 把本应用自己的日志一直记进私有目录（「导出诊断日志」用）。车机的日志缓冲常常只有 256 KB、全车共用，
  * 事后再读早就被冲掉了，所以要边跑边记。
  *
  * - 起一个 `logcat` 子进程：普通应用本来就只读得到自己的日志，安卓 7.0 起再按本进程号过滤一遍；
- *   逐行写进 [CURRENT]，满 [MAX_FILE_BYTES] 就换成 [PREVIOUS]（旧的删掉），最多两份。
+ *   经 [DiagnosticLogWriter] 批量缓冲写进 [CURRENT]（导出/上传前显式 [flush]），满 [MAX_FILE_BYTES] 换成 [PREVIOUS]（旧的删掉），最多两份。
  * - 启动时把系统崩溃缓冲里本应用的记录存进 [CRASH] / [SYSTEM_CRASH]；4.4 没有 crash buffer 时从 main 缓冲筛选。
  * - [installCrashHandler] 另把 Java 未捕获异常同步追加到 [JAVA_CRASH]，不依赖系统 crash buffer。
  * - `logcat` 子进程意外退出时隔几秒重启，最多 [MAX_RESTARTS] 次；起不来就不记（不影响别的功能）。
@@ -33,6 +34,11 @@ internal object LogRecorder {
     const val DIR = "diagnostics"
     const val CURRENT = "log.txt"
     const val PREVIOUS = "log.1.txt"
+
+    /** 会话关键事件独立持久化文件（两卷，单卷 512KB）：避免被音频/视频/导航日志刷屏挤掉早期握手。 */
+    const val KEY_CURRENT = "key-events.txt"
+    const val KEY_PREVIOUS = "key-events.1.txt"
+    const val MAX_KEY_FILE_BYTES = 512L * 1024L
 
     /** 旧版本沿用的系统崩溃缓冲文件名；现在仍会导出，但不再覆盖它。 */
     const val CRASH = "crash.txt"
@@ -50,14 +56,20 @@ internal object LogRecorder {
     private const val MAX_RESTARTS = 20
     private const val RESTART_DELAY_MS = 5_000L
 
+    /** 周期兜底 flush 间隔：日志静默期也保证最多 1 秒内的日志落盘；高频日志由字节阈值提前触发。 */
+    private const val PERIODIC_FLUSH_MS = 1_000L
+
     private val lock = Any()
 
     @Volatile
     private var dir: File? = null
     @Volatile
     private var previousPid: String? = null
-    private var writer: BufferedWriter? = null
-    private var written = 0L
+    private var logWriter: DiagnosticLogWriter? = null
+    private var keyWriter: DiagnosticLogWriter? = null
+    private val keyFilter = KeyEventFilter()
+    private val keyTimeFormat = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    private var flushExecutor: ScheduledExecutorService? = null
 
     /** 开始记（应用启动时调一次；再调不做什么）。 */
     fun start(context: Context) {
@@ -107,6 +119,12 @@ internal object LogRecorder {
     fun logFiles(): List<File> {
         val d = dir ?: return emptyList()
         return listOf(File(d, PREVIOUS), File(d, CURRENT)).filter { it.isFile }
+    }
+
+    /** 会话关键事件文件，旧的在前。 */
+    fun keyEventFiles(): List<File> {
+        val d = dir ?: return emptyList()
+        return listOf(File(d, KEY_PREVIOUS), File(d, KEY_CURRENT)).filter { it.isFile && it.length() > 0L }
     }
 
     /** 所有崩溃证据：应用自记的 Java 异常优先，其次系统 crash 缓冲和 native 崩溃片段。 */
@@ -160,20 +178,48 @@ internal object LogRecorder {
         }
     }
 
-    /** 把还在缓冲里的几行写进文件（导出前调）。 */
+    /** 把还在缓冲里的日志写进文件（导出/上传前与周期兜底定时器调用）。 */
     fun flush() {
-        synchronized(lock) {
-            try {
-                writer?.flush()
-            } catch (e: IOException) {
-                // 写不进去就算了，导出的是已经写进去的部分。
-            }
-        }
+        logWriter?.flush()
+        keyWriter?.flush()
+    }
+
+    /** 显式记录一条关键生命周期事件到关键事件文件（不依赖 logcat 行过滤）。 */
+    fun event(text: String) {
+        val stamp = synchronized(keyTimeFormat) { keyTimeFormat.format(Date()) }
+        keyWriter?.append(keyFilter.formatForStore("$stamp [关键事件] $text"))
     }
 
     private fun run() {
         saveCrashBuffer()
-        synchronized(lock) { openWriter() }
+        synchronized(lock) {
+            val d = dir
+            if (d != null && logWriter == null) {
+                logWriter = DiagnosticLogWriter(d, CURRENT, PREVIOUS, MAX_FILE_BYTES, flushIntervalMs = PERIODIC_FLUSH_MS)
+            }
+            if (d != null && keyWriter == null) {
+                keyWriter = DiagnosticLogWriter(
+                    d,
+                    KEY_CURRENT,
+                    KEY_PREVIOUS,
+                    MAX_KEY_FILE_BYTES,
+                    flushBytes = 32 * 1024,
+                    flushIntervalMs = PERIODIC_FLUSH_MS,
+                )
+            }
+            if (flushExecutor == null && logWriter != null) {
+                val executor = Executors.newSingleThreadScheduledExecutor { r ->
+                    Thread(r, "OpenHC-LogFlush").apply { isDaemon = true }
+                }
+                executor.scheduleWithFixedDelay(
+                    { try { logWriter?.flush(); keyWriter?.flush() } catch (_: Exception) { /* 兜底不抛 */ } },
+                    PERIODIC_FLUSH_MS,
+                    PERIODIC_FLUSH_MS,
+                    TimeUnit.MILLISECONDS,
+                )
+                flushExecutor = executor
+            }
+        }
         mark("进程 ${Process.myPid()} 开始记录")
         var restarts = 0
         while (true) {
@@ -225,56 +271,18 @@ internal object LogRecorder {
     }
 
     private fun write(line: String) {
-        synchronized(lock) {
-            val w = writer ?: return
-            try {
-                w.write(line)
-                w.write("\n")
-                w.flush()
-                written += line.toByteArray(Charsets.UTF_8).size + 1L
-                if (written >= MAX_FILE_BYTES) rotate()
-            } catch (e: IOException) {
-                // 写满或者文件出问题：丢这一行，下一行再试。
-            }
+        logWriter?.append(line)
+        try {
+            val now = System.currentTimeMillis()
+            if (keyFilter.accept(line, now)) keyWriter?.append(keyFilter.formatForStore(line))
+        } catch (_: RuntimeException) {
+            // 关键事件筛选失败不影响主日志记录。
         }
     }
 
     private fun mark(text: String) {
         val time = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
         write("===== $time OpenHC 诊断记录：$text =====")
-    }
-
-    /** 调用时持有 [lock]。 */
-    private fun openWriter() {
-        val d = dir ?: return
-        val file = File(d, CURRENT)
-        written = if (file.isFile) file.length() else 0L
-        if (written >= MAX_FILE_BYTES) return rotate()
-        writer = try {
-            BufferedWriter(OutputStreamWriter(FileOutputStream(file, true), Charsets.UTF_8))
-        } catch (e: IOException) {
-            Log.w(TAG, "打不开诊断日志文件：${e.message}")
-            null
-        }
-    }
-
-    /** 调用时持有 [lock]。 */
-    private fun rotate() {
-        val d = dir ?: return
-        try {
-            writer?.close()
-        } catch (e: IOException) {
-            // 关不掉也接着换。
-        }
-        writer = null
-        File(d, PREVIOUS).delete()
-        File(d, CURRENT).renameTo(File(d, PREVIOUS))
-        written = 0L
-        writer = try {
-            BufferedWriter(OutputStreamWriter(FileOutputStream(File(d, CURRENT), false), Charsets.UTF_8))
-        } catch (e: IOException) {
-            null
-        }
     }
 
     /**

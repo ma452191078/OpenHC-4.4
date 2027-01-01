@@ -179,21 +179,13 @@ object PlatformCompat {
         }
 
     /**
-     * 解码器的名字（日志用）。`MediaCodec.getName` 是 API 18 才有；低版本从 `MediaCodecInfo` 里取。
-     * 都拿不到时返回 "codec"。
+     * 解码器的名字（日志用）。`MediaCodec.getName` 自 API 18（minSdk）起可用；异常时兜底返回 "codec"。
      */
-    fun codecName(codec: MediaCodec): String =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-            codec.name
-        } else {
-            try {
-                // 4.x 上没有公开的「从 MediaCodec 反查名字」，只能按类型名猜一个能对上清单的。
-                val list = MediaCodecListCompat.infos()
-                list.firstOrNull { codec.javaClass.name.contains(it.name, ignoreCase = true) }?.name ?: "codec"
-            } catch (e: Exception) {
-                "codec"
-            }
-        }
+    fun codecName(codec: MediaCodec): String = try {
+        codec.name
+    } catch (e: RuntimeException) {
+        "codec"
+    }
 
     /**
      * 解码器错误的补充说明（日志用）。`CodecException.getDiagnosticInfo` 是 API 21 才有；
@@ -211,34 +203,15 @@ object PlatformCompat {
     // ---------------- HandlerThread ----------------
 
     /**
-     * 让 [android.os.HandlerThread] 退出。
-     *
-     * `HandlerThread.quitSafely()` 是 API 18（安卓 4.3）才有；安卓 4.1～4.2 上直接调会
-     * `NoSuchMethodError` 当场闪退（2026-12-03 反馈：安卓 4.2.2 车机必崩）。
-     * 低版本退化成 `quit()`：同样会退出消息循环，区别只是不再处理「延迟到将来」的消息——
-     * 这些线程的收尾消息都是 `post` 立即投递的，所以行为等价。
-     *
-     * 返回是否成功退出（低版本的 `quit()` 无返回值，按「已请求退出」记 true）。
+     * 让 [android.os.HandlerThread] 退出。最低支持已统一为 Android 4.3（API 18），
+     * `quitSafely()` 自 API 18 起存在；已入队的立即消息照常执行完。
      */
-    @Suppress("DEPRECATION")
-    fun quitThread(thread: android.os.HandlerThread): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-            thread.quitSafely()
-        } else {
-            thread.quit()
-            true
-        }
+    fun quitThread(thread: android.os.HandlerThread): Boolean = thread.quitSafely()
 
     /**
-     * 视图所在的 [Display]。`View.getDisplay` 是 API 17 才有；低版本走 `WindowManager.getDefaultDisplay()`。
+     * 视图所在的 [Display]。`View.getDisplay` 自 API 17 起可用，minSdk 18 下直接调用。
      */
-    @Suppress("DEPRECATION")
-    fun displayOf(view: android.view.View): Display? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-            view.display
-        } else {
-            (view.context.getSystemService(android.content.Context.WINDOW_SERVICE) as? android.view.WindowManager)?.defaultDisplay
-        }
+    fun displayOf(view: android.view.View): Display? = view.display
 
 
     /**

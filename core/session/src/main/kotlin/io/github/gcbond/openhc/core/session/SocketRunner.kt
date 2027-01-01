@@ -120,9 +120,21 @@ class SocketRunner(
         override fun closeSocket() = closeQuietly(server)
     }
 
-    private class ConnectionResource(id: Int, val socket: Socket, buffers: Int, size: Int) : Resource(id) {
+    private class ConnectionResource(
+        id: Int,
+        val socket: Socket,
+        buffers: Int,
+        size: Int,
+        private val channel: SessionChannel,
+    ) : Resource(id) {
         val pool = BufferPool(buffers, size)
-        override fun closeSocket() = closeQuietly(socket)
+        override fun closeSocket() {
+            // 元数据 TCP 关闭时设 SO_LINGER(1,0) 立即发 RST 断开：避免手机侧残留旧连接句柄迟迟不开新端口（ISS-08）。
+            if (channel == SessionChannel.METADATA) {
+                runCatching { socket.setSoLinger(true, 0) }
+            }
+            closeQuietly(socket)
+        }
     }
 
     private class UdpResource(id: Int, val socket: DatagramSocket, buffers: Int, size: Int) : Resource(id) {
@@ -211,6 +223,30 @@ class SocketRunner(
 
     /** 等协议线程结束（全部资源已关闭、全部线程已退出）。 */
     fun awaitTermination(timeoutMillis: Long): Boolean = terminated.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    /**
+     * 静默断链并等待协议线程退出：**不调用 session.stop（不发 RTSP TEARDOWN）**。
+     *
+     * 用途：有线音频通道坏掉时做原地软恢复——让手机看到 TCP 控制连接断开但仍留在 HiCar 会话与 USB 网卡态，
+     * 随后车机用原控制端口 resumeOnNcm 重接（和进程被系统杀掉后免拔线接管同理）。
+     * 会阻塞最多 [Options.stopGraceMillis] 等线程收尾，请只在后台线程调用。
+     */
+    fun abandonAndClose() {
+        synchronized(lock) {
+            if (!started) {
+                started = true
+                terminated.countDown()
+                return
+            }
+        }
+        abandoned = true
+        queue.add(Input.Wake)
+        // 先直接关掉全部 socket 使阻塞中的读/写立刻失败退出；runLoop 循环顶部已判 !abandoned 不会执行 Input.Stop。
+        val targets = synchronized(lock) { resources.values.toList() }
+        for (resource in targets) resource.close()
+        queue.add(Input.Wake)
+        if (!awaitTermination(options.stopGraceMillis)) options.log("静默断链后协议线程仍未退出")
+    }
 
     /**
      * 结束并等待：先 [stop] 请会话正常收尾；[Options.stopGraceMillis] 内没结束，就从当前线程直接关掉全部 socket
@@ -416,7 +452,7 @@ class SocketRunner(
 
     private fun connect(action: SessionAction.Connect) {
         val socket = Socket()
-        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(action.id, socket, options.buffersPerConnection, options.readBufferBytes, action.channel)
         val thread = newThread(action.channel, action.id) {
             try {
                 socket.connect(InetSocketAddress(InetAddress.getByName(action.host), action.port), options.connectTimeoutMillis)
@@ -600,7 +636,7 @@ class SocketRunner(
             if (!listener.closed.get()) post(Input.Failed(action.id, "${action.channel.label}监听出错：${describe(e)}"))
             return
         }
-        val connection = ConnectionResource(action.acceptId, socket, options.buffersPerConnection, options.readBufferBytes)
+        val connection = ConnectionResource(action.acceptId, socket, options.buffersPerConnection, options.readBufferBytes, action.channel)
         if (!register(connection, null)) {
             closeQuietly(socket)
             return

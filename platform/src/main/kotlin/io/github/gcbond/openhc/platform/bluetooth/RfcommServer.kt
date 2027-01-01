@@ -120,6 +120,8 @@ class RfcommServer(
      * 开监听。上一次连接刚收尾时蓝牙栈可能还没放开同一个服务记录，系统偶尔报 IOException（Error: -1）；
      * 隔一会儿重开通常就好，所以先重试几次，真不行再上报。
      */
+    // 调用方经 WirelessPermissions 在运行时校验 BLUETOOTH_CONNECT；下方 catch SecurityException 兜底无权限场景。
+    @SuppressLint("MissingPermission")
     private fun openServer(): BluetoothServerSocket? {
         var last: Throwable? = null
         for (attempt in 0 until OPEN_ATTEMPTS) {

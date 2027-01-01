@@ -17,7 +17,8 @@ internal object SystemBars {
      * 进入沉浸。fullScreen=false 时只藏状态栏、保留导航栏（与原版语义一致）。
      */
     fun hide(window: Window, view: View, fullScreen: Boolean) {
-        var flags = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+        // 0x1000 = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY（flag 位常量内联；低版本忽略未知位，避免 InlinedApi）。
+        var flags = 0x00001000 or
             View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
             View.SYSTEM_UI_FLAG_FULLSCREEN

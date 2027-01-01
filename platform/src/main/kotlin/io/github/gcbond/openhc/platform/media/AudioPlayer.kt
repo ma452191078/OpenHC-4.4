@@ -178,6 +178,10 @@ class AudioPlayer(
     private var framesWritten = 0L
     private var playing = false
     private var started = false
+
+    /** 只在播放线程递增，经 [emptySkips] 跨线程读。 */
+    @Volatile
+    private var emptySkipCount = 0L
     private var dead = false
     private var decoder: MediaCodec? = null
     private var decoderErrors = 0
@@ -218,6 +222,12 @@ class AudioPlayer(
 
     /** 累计放空次数。 */
     val starvations: Int get() = queue.starvations
+
+    /**
+     * 累计因缓冲未攒够（暂停或重新起播攒数据中）而空转跳过、没写音轨的次数：播放线程每次 [POLL_MILLIS]ms
+     * 没取到可播块且当前不在出声时加一。用于区分「手机停发导致一直空转」和「收包正常但车机消费慢」。
+     */
+    val emptySkips: Long get() = emptySkipCount
 
     /** 稳态削峰丢掉的块数和毫秒数（累计）。 */
     val trimmedChunks: Int get() = queue.trimmedChunks
@@ -294,6 +304,7 @@ class AudioPlayer(
                 applyVolume(false)
                 reportDrops()
                 if (chunk == null) {
+                    if (!playing) emptySkipCount++
                     // 正在放时把解码器里晚出来的帧也写进去；放空暂停期间不取，免得提前把音轨拉起来。
                     if (playing) decoder?.let { drainQuietly(it, 0L) }
                     checkStarved()
@@ -559,9 +570,10 @@ class AudioPlayer(
         val rate = adts?.sampleRate ?: format.sampleRate
         val channels = if (adts != null && adts.channelConfig in 1..2) adts.channelConfig else format.channels
         return try {
-            val mediaFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, channels)
+            val mime = "audio/mp4a-latm" // MediaFormat.MIMETYPE_AUDIO_AAC（字符串内联，避免 API 21 常量 InlinedApi）
+            val mediaFormat = MediaFormat.createAudioFormat(mime, rate, channels)
             mediaFormat.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-            val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            val codec = MediaCodec.createDecoderByType(mime)
             codec.configure(mediaFormat, null, null, 0)
             codec.start()
             decoder = codec

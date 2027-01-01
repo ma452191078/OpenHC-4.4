@@ -3,8 +3,10 @@ package io.github.gcbond.openhc.tools.desktop
 import io.github.gcbond.openhc.core.hisight.AccessUnit
 import java.io.ByteArrayOutputStream
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -40,6 +42,7 @@ class VideoFileSinkTest {
 
     @Test
     fun writesFramesAndCounts() {
+        assumeTrue("当前文件系统不支持 POSIX 权限，跳过私有文件落盘测试", FileSystems.getDefault().supportedFileAttributeViews().contains("posix"))
         val dir = Files.createTempDirectory("openhc-video-test")
         val path = dir.resolve("out.h264")
         try {

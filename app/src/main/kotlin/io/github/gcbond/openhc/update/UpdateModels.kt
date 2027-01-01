@@ -29,9 +29,26 @@ enum class UpdatePhase {
     DOWNLOADING,
     /** 下载完，正在算 SHA256。 */
     VERIFYING,
+    /** 安装包已下载并通过 SHA256 与签名校验，等待车主安装（投屏中暂不自动拉起安装器）。 */
+    READY_TO_INSTALL,
     /** 校验通过，已把安装包交给系统安装器。 */
     INSTALLING,
     FAILED,
+}
+
+/** 安装时机与「立即安装」前置条件的纯逻辑（不碰安卓 API，便于单测）。 */
+internal object UpdateInstallPolicy {
+
+    /** 下载或校验中不并发发起新的安装流程。 */
+    fun isBusy(phase: UpdatePhase): Boolean =
+        phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.VERIFYING
+
+    /** 校验通过后是否暂缓拉起系统安装器：投屏活跃时暂缓，非投屏保持原有自动安装行为。 */
+    fun shouldDeferInstall(projectionActive: Boolean): Boolean = projectionActive
+
+    /** 车主主动点「立即安装」是否受理：有发行版信息且当前不在下载/校验中。 */
+    fun canInstallNow(state: UpdateUiState): Boolean =
+        state.release != null && !isBusy(state.phase)
 }
 
 /** 更新流程对外暴露的状态（主线程回调）。 */

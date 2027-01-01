@@ -2,13 +2,12 @@ package io.github.gcbond.openhc.platform.media
 
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
-import android.media.MediaFormat
 import android.os.Build
 import java.util.Locale
 
 /** 系统里的 H.264 解码器，按优先顺序排好，配置失败时依次换下一个。 */
 internal object DecoderCatalog {
-    const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
+    const val MIME = "video/avc" // MediaFormat.MIMETYPE_VIDEO_AVC（同值字面量，兼容 minSdk 18）
 
     class Candidate(
         val name: String,

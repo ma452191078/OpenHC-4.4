@@ -40,7 +40,8 @@ import java.util.EnumMap
  *   来电和通话中媒体在本地静音，挂断后恢复。
  * - 声明 PCM 时的判定（[AudioEvent.CodecVerdict]）按手机记进设置（[AudioPreferences.recordPcmVerdict]），
  *   「不出声」的手机下次连接改声明 AAC。
- * - 每一路每 [STATS_EVERY] 包记一行统计，带我们这边的延迟拆分。
+ * - 每一路用 [AudioArrivalStats] 统计收包速率、包间隔抖动和放空次数，区分「上游没发包/丢包」与「车机消费慢」；
+ *   正常周期摘要每 [PERIODIC_STATS_INTERVAL_MS]ms 一条并带上延迟拆分，放空等异常按 [ABNORMAL_LOG_INTERVAL_MS]ms 限流告警。
  */
 internal class AudioOutput(
     context: Context,
@@ -132,6 +133,19 @@ internal class AudioOutput(
     private var lastChannelMonitorAt = 0L
     private val lastSystemStreamVolumes = HashMap<Int, Int>()
 
+    /** 压低观察明细降频：判据不变时每 [PERIODIC_STATS_INTERVAL_MS]ms 一条，判据切换时立即记（只在 [lock] 里读写）。 */
+    private var lastDuckObservedLogAt = 0L
+    private var lastDuckObservedEvidence: AudioDuckMonitor.Evidence? = null
+
+    /** PCM 头抽样日志限流：起播前几条全留，之后每 [PERIODIC_STATS_INTERVAL_MS]ms 一条（只在 [lock] 里读写）。 */
+    private var pcmHeaderBurstLogged = 0
+    private var lastPcmHeaderNoteAt = 0L
+    private var suppressedPcmHeaderNotes = 0
+
+    /** RTP 序号跳变告警限流（只在 [lock] 里读写）。 */
+    private var lastRtpGapNoteAt = 0L
+    private var suppressedRtpGapNotes = 0
+
     /** 最近一次收到控制连接上的声音（[AudioStreamInfo.CONTROL_SESSION_ID] 开头的会话）的时刻。 */
     private var lastControlAudioAt = 0L
 
@@ -146,6 +160,22 @@ internal class AudioOutput(
     private inner class Stream(val key: StreamKey, val usage: AudioUsage) : AudioPlayer.Listener {
         lateinit var player: AudioPlayer
         var packets = 0L
+
+        /** 这一路的到达与放空归因统计（与其它路分开，避免导航音路掩盖音乐路或反之）。只在 [lock] 里读写。 */
+        val arrivalStats = AudioArrivalStats()
+        var transportLabel = ""
+        var lastDetailedStatsAt = 0L
+        var lastAbnormalLogAt = 0L
+        var suppressedStarvations = 0
+        var idleSkipsAtLastLog = 0L
+
+        /** 打过告警、还没配过恢复日志的放空为 true：只给告警过的放空配一条恢复 INFO。 */
+        var starvedWarnedOpen = false
+        var lastDropLogAt = 0L
+        var suppressedDrops = 0
+        var lastFailedLogAt = 0L
+        var suppressedFailures = 0
+
         private var sounding = false
         private var finished = false
 
@@ -155,9 +185,64 @@ internal class AudioOutput(
                 onAudioRms(this, event)
                 return
             }
-            Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
-            if (event is AudioPlayer.Event.TrackReady) {
-                synchronized(lock) { logChannelMonitorLocked("音轨就绪（${label()}）", force = true) }
+            val now = SystemClock.elapsedRealtime()
+            synchronized(lock) {
+                if (closed) return
+                when (event) {
+                    is AudioPlayer.Event.Starved -> {
+                        arrivalStats.onStarvation(now)
+                        // 清空这一秒摘要窗口计数，告警统一在这里按限流输出，避免同一时刻再冒一条窗口摘要。
+                        arrivalStats.pollSummary(now)
+                        if (lastAbnormalLogAt == 0L || now - lastAbnormalLogAt >= ABNORMAL_LOG_INTERVAL_MS) {
+                            val idleDelta = (player.emptySkips - idleSkipsAtLastLog).coerceAtLeast(0L)
+                            Log.w(
+                                TAG,
+                                "[$attemptId] ${label()}播放器：$event；${arrivalStats.snapshot(now).summaryText()}；" +
+                                    "窗口内空转跳过 $idleDelta 次，累计空转跳过 ${player.emptySkips} 次" +
+                                    omittedLogSuffix(suppressedStarvations, "次放空"),
+                            )
+                            lastAbnormalLogAt = now
+                            suppressedStarvations = 0
+                            idleSkipsAtLastLog = player.emptySkips
+                            starvedWarnedOpen = true
+                        } else {
+                            suppressedStarvations++
+                        }
+                    }
+                    is AudioPlayer.Event.Resumed -> {
+                        if (starvedWarnedOpen) {
+                            starvedWarnedOpen = false
+                            Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
+                        }
+                    }
+                    is AudioPlayer.Event.Dropped -> {
+                        if (lastDropLogAt == 0L || now - lastDropLogAt >= ABNORMAL_LOG_INTERVAL_MS) {
+                            Log.w(TAG, "[$attemptId] ${label()}播放器：$event" + omittedLogSuffix(suppressedDrops, "次丢帧报告"))
+                            lastDropLogAt = now
+                            suppressedDrops = 0
+                        } else {
+                            suppressedDrops++
+                        }
+                    }
+                    is AudioPlayer.Event.Failed -> {
+                        if (event.fatal || lastFailedLogAt == 0L || now - lastFailedLogAt >= ABNORMAL_LOG_INTERVAL_MS) {
+                            Log.w(
+                                TAG,
+                                "[$attemptId] ${label()}播放器：$event" + omittedLogSuffix(suppressedFailures, "条非致命错误"),
+                            )
+                            lastFailedLogAt = now
+                            suppressedFailures = 0
+                        } else {
+                            suppressedFailures++
+                        }
+                    }
+                    else -> {
+                        Log.i(TAG, "[$attemptId] ${label()}播放器：$event")
+                        if (event is AudioPlayer.Event.TrackReady) {
+                            logChannelMonitorLocked("音轨就绪（${label()}）", force = true)
+                        }
+                    }
+                }
             }
             when (event) {
                 is AudioPlayer.Event.Started, is AudioPlayer.Event.Resumed -> sound(true)
@@ -199,7 +284,7 @@ internal class AudioOutput(
     }
 
     override fun onAudioEvent(event: AudioEvent) {
-        Log.i(TAG, "[$attemptId] $event")
+        logAudioEventThrottled(event)
         capture()?.onEvent(event)
         when (event) {
             is AudioEvent.PhoneFocus -> onPhoneFocus(event.message)
@@ -266,8 +351,10 @@ internal class AudioOutput(
                 return
             }
             val stream = streamFor(packet, stale) ?: return
-            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = SystemClock.elapsedRealtime()
-            lastAudioPacketAtMillis = SystemClock.elapsedRealtime()
+            val now = SystemClock.elapsedRealtime()
+            if (packet.stream.dataSessionId.startsWith(AudioStreamInfo.CONTROL_SESSION_ID)) lastControlAudioAt = now
+            lastAudioPacketAtMillis = now
+            stream.transportLabel = packet.stream.transport.label
             val target = stream.player
             when (packet.codec) {
                 AudioCodec.PCM -> target.queuePcm(
@@ -276,14 +363,36 @@ internal class AudioOutput(
                 AudioCodec.AAC -> target.queueAac(packet.data, packet.offset, packet.length)
             }
             stream.packets++
-            if (stream.packets % STATS_EVERY == 0L) {
+            stream.arrivalStats.onPacket(now, expectedPacketIntervalMs(packet))
+            if (now - stream.lastDetailedStatsAt >= PERIODIC_STATS_INTERVAL_MS) {
+                // 每 30 秒一条合并摘要（到达归因 + 延迟拆分合在一起），不再每 500 包单独刷统计。
+                stream.lastDetailedStatsAt = now
+                stream.arrivalStats.pollSummary(now)
                 val underruns = target.trackUnderruns?.let { "，音轨欠载 $it 次" } ?: ""
                 Log.i(
                     TAG,
-                    "[$attemptId] ${stream.label()}已送进播放器 ${stream.packets} 包（静音 $muted）；${target.latency ?: "延迟还没测到"}；" +
+                    "[$attemptId] ${stream.label()}播放摘要（${stream.transportLabel}）：${stream.arrivalStats.snapshot(now).summaryText()}；" +
+                        "累计送进 ${stream.packets} 包（静音 $muted）；${target.latency ?: "延迟还没测到"}；" +
                         "起播压回丢 ${target.startTrimmedMillis}ms，削峰丢 ${target.trimmedMillis}ms（${target.trimmedChunks} 块），" +
-                        "突发超限丢 ${target.droppedMillis}ms，放空 ${target.starvations} 次$underruns",
+                        "突发超限丢 ${target.droppedMillis}ms，累计放空 ${target.starvations} 次$underruns，" +
+                        "空转跳过累计 ${target.emptySkips} 次",
                 )
+            } else {
+                // 非异常的每秒摘要只更新统计不打日志（满足降频）；窗口内出现放空时按异常限流补一条归因摘要。
+                val summary = stream.arrivalStats.pollSummary(now)
+                if (summary != null && summary.starvations > 0 &&
+                    (stream.lastAbnormalLogAt == 0L || now - stream.lastAbnormalLogAt >= ABNORMAL_LOG_INTERVAL_MS)
+                ) {
+                    val idleDelta = (target.emptySkips - stream.idleSkipsAtLastLog).coerceAtLeast(0L)
+                    Log.w(
+                        TAG,
+                        "[$attemptId] ${stream.label()}异常窗口摘要：${summary.summaryText()}；窗口内空转跳过 $idleDelta 次" +
+                            omittedLogSuffix(stream.suppressedStarvations, "次放空"),
+                    )
+                    stream.lastAbnormalLogAt = now
+                    stream.suppressedStarvations = 0
+                    stream.idleSkipsAtLastLog = target.emptySkips
+                }
             }
         }
     }
@@ -463,16 +572,79 @@ internal class AudioOutput(
 
     // ---------------- 诊断监控日志（标签 OpenHC-Audio，带 [音频监控] 前缀，会进导出日志） ----------------
 
+    /** 非周期生命周期事件原样打 INFO；拆包里的周期 PCM 头抽样、高频 RTP 跳变提示按规则降频。 */
+    private fun logAudioEventThrottled(event: AudioEvent) {
+        if (event !is AudioEvent.Note) {
+            Log.i(TAG, "[$attemptId] $event")
+            return
+        }
+        val msg = event.message
+        synchronized(lock) {
+            val now = SystemClock.elapsedRealtime()
+            when {
+                msg.startsWith("PCM 头（") -> {
+                    if (pcmHeaderBurstLogged < PCM_HEADER_BURST_COUNT) {
+                        pcmHeaderBurstLogged++
+                        lastPcmHeaderNoteAt = now
+                        Log.i(TAG, "[$attemptId] $event")
+                    } else if (now - lastPcmHeaderNoteAt >= PERIODIC_STATS_INTERVAL_MS) {
+                        Log.i(
+                            TAG,
+                            "[$attemptId] $event" + omittedLogSuffix(suppressedPcmHeaderNotes, "条 PCM 头抽样"),
+                        )
+                        lastPcmHeaderNoteAt = now
+                        suppressedPcmHeaderNotes = 0
+                    } else {
+                        suppressedPcmHeaderNotes++
+                    }
+                }
+                msg.contains("RTP 序号跳变") -> {
+                    if (lastRtpGapNoteAt == 0L || now - lastRtpGapNoteAt >= ABNORMAL_LOG_INTERVAL_MS) {
+                        Log.w(
+                            TAG,
+                            "[$attemptId] $event" + omittedLogSuffix(suppressedRtpGapNotes, "次序号跳变提示"),
+                        )
+                        lastRtpGapNoteAt = now
+                        suppressedRtpGapNotes = 0
+                    } else {
+                        suppressedRtpGapNotes++
+                    }
+                }
+                else -> Log.i(TAG, "[$attemptId] $event")
+            }
+        }
+    }
+
+    private fun omittedLogSuffix(count: Int, what: String): String =
+        if (count > 0) "（另有 $count ${what}因限流未逐条打印）" else ""
+
+    private fun expectedPacketIntervalMs(packet: AudioPacket): Double = AudioArrivalStats.expectedIntervalMillis(
+        isAac = packet.codec == AudioCodec.AAC,
+        sampleRate = packet.stream.sampleRate,
+        bitsPerSample = packet.stream.bitsPerSample,
+        channels = packet.stream.channels,
+        lengthBytes = packet.length,
+    )
+
     private fun logDuckEventsLocked(events: List<AudioDuckMonitor.Event>) {
         for (event in events) {
             when (event) {
-                is AudioDuckMonitor.Event.Started -> Log.i(
-                    TAG,
-                    "[$attemptId] [音频监控][压低来源] 开始观察导航时段：${event.reason}；" +
-                        "播报前媒体基线 ${dbfs(event.baseline)} dBFS（同时记录手机焦点、车机音轨音量、系统流音量）",
-                )
+                is AudioDuckMonitor.Event.Started -> {
+                    lastDuckObservedLogAt = 0L
+                    lastDuckObservedEvidence = null
+                    Log.i(
+                        TAG,
+                        "[$attemptId] [音频监控][压低来源] 开始观察导航时段：${event.reason}；" +
+                            "播报前媒体基线 ${dbfs(event.baseline)} dBFS（同时记录手机焦点、车机音轨音量、系统流音量）",
+                    )
+                }
                 is AudioDuckMonitor.Event.Observed -> {
                     val s = event.sample
+                    val evidenceChanged = s.evidence != lastDuckObservedEvidence
+                    val due = lastDuckObservedLogAt == 0L || s.nowMillis - lastDuckObservedLogAt >= PERIODIC_STATS_INTERVAL_MS
+                    if (!evidenceChanged && !due) continue
+                    lastDuckObservedEvidence = s.evidence
+                    lastDuckObservedLogAt = s.nowMillis
                     val ratioText = s.ratio?.let { "（基线的 %.0f%%）".format(it * 100) } ?: ""
                     val verdict = when (s.evidence) {
                         AudioDuckMonitor.Evidence.PHONE_DATA_REDUCED ->
@@ -493,6 +665,8 @@ internal class AudioOutput(
                     )
                 }
                 is AudioDuckMonitor.Event.Ended -> {
+                    lastDuckObservedLogAt = 0L
+                    lastDuckObservedEvidence = null
                     val ratioText = event.minRatio?.let { "%.0f%%".format(it * 100) } ?: "未知"
                     val conclusion = when {
                         event.sawPhoneDataReduced && event.sawLocalVolumeChange ->
@@ -708,6 +882,8 @@ internal class AudioOutput(
         }
         val usage = usageOf(packet.route)
         val stream = Stream(key, usage)
+        stream.lastDetailedStatsAt = SystemClock.elapsedRealtime()
+        stream.transportLabel = packet.stream.transport.label
         // 播视频时音乐用专门的中等厚度参数（[videoTuning]）：默认那套太薄会欠载抢拍，
         // 纯音乐那套太厚又差一秒。纯听音乐时照旧，无线再多垫一点。
         val videoThin = videoActive && usage == AudioUsage.MEDIA
@@ -752,8 +928,14 @@ internal class AudioOutput(
     private companion object {
         const val TAG = "OpenHC-Audio"
 
-        /** 每一路每这么多包记一行统计（媒体 AAC 约 10 秒）。 */
-        const val STATS_EVERY = 500L
+        /** 正常周期统计/监控日志的最小间隔（30 秒摘要；不再按包数每 500 包打一条）。 */
+        private const val PERIODIC_STATS_INTERVAL_MS = 30_000L
+
+        /** 异常日志（缓冲放空、丢帧、非致命错误、RTP 跳变）限流间隔：既保留异常证据，又防异常时刷屏。 */
+        private const val ABNORMAL_LOG_INTERVAL_MS = 8_000L
+
+        /** 起播 PCM 头原样保留条数（核对字节序与去头规则），之后的每 500 包抽样按 30 秒降频。 */
+        private const val PCM_HEADER_BURST_COUNT = 3
 
         /** 无线时音乐和导航多攒的毫秒数：车机扫描 WiFi 时投屏信道一次停 0.1～0.3 秒，留点余量。 */
         const val WIRELESS_CUSHION_MILLIS = 300
@@ -761,8 +943,8 @@ internal class AudioOutput(
         /** 控制连接上的声音这么久之内收到过，就算还在放。 */
         private const val CONTROL_AUDIO_ACTIVE_MS = 1_500L
 
-        /** 分通道状态周期日志最小间隔。 */
-        private const val CHANNEL_MONITOR_INTERVAL_MS = 2_000L
+        /** 分通道状态周期日志最小间隔（30 秒；force=true 的关键事件不受限）。 */
+        private const val CHANNEL_MONITOR_INTERVAL_MS = PERIODIC_STATS_INTERVAL_MS
 
         /** 共存补偿：实测手机把音乐压到 20%（约 -14dB），增益最多补到 5.5 倍留点余量。 */
         private const val COMPENSATION_MAX = 5.5f

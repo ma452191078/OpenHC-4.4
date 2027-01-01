@@ -70,8 +70,11 @@ internal object MotionEventParcel {
             buf.putInt(TOOL_TYPE_FINGER)
         }
         buf.putLong(eventTimeMs)
-        for (p in points) {
-            val up = action == ACTION_UP || action == ACTION_POINTER_UP
+        // 只有本次被抬起的那一个触点（actionIndex 处）pressure/size 归零；其余手指仍在按着，pressure 保持 1。
+        val baseAction = action and 0xFF
+        val actionIndex = (action ushr 8) and 0xFF
+        for ((i, p) in points.withIndex()) {
+            val up = baseAction == ACTION_UP || (baseAction == ACTION_POINTER_UP && i == actionIndex)
             buf.putLong(COORD_AXES_BITS)
             buf.putFloat(p.x.toFloat())
             buf.putFloat(p.y.toFloat())

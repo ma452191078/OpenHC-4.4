@@ -201,6 +201,17 @@ internal class FakeDmsdp(private val calls: MutableList<String>) : DmsdpLayer {
             else -> emptyList()
         }
     }
+    var isEncryptedFlag: Boolean = false
+    override val isEncrypted: Boolean get() = isEncryptedFlag
+    val deviceDataSent = ArrayList<ByteArray>()
+    var onSendDeviceData: ((ByteArray) -> List<DmsdpOutput>)? = null
+
+    override fun sendDeviceData(module: Long, type: Int, data: ByteArray): List<DmsdpOutput> {
+        deviceDataSent += data
+        return onSendDeviceData?.invoke(data)
+            ?: listOf(DmsdpAction.Send(DmsdpChannel.CONTROL, "touch:${data.size}".bytes()))
+    }
+
     var onTickHandler: (Long) -> List<DmsdpOutput> = { emptyList() }
     var onClosedHandler: (DmsdpChannel) -> List<DmsdpOutput> = { emptyList() }
     var onDatagramHandler: (String) -> List<DmsdpOutput> = { emptyList() }
@@ -345,9 +356,13 @@ internal class FakeHiSight(private val calls: MutableList<String>) : HiSightLaye
         return end(HiSightEndReason.REMOTE_CONTROL_CLOSED)
     }
 
+    val inputsSent = ArrayList<HiSightInput>()
+    var onSendInput: ((HiSightInput) -> List<HiSightOutput>)? = null
+
     override fun sendInput(input: HiSightInput): List<HiSightOutput> {
         calls += "hisight.sendInput"
-        return listOf(HiSightOutput.Send(HiSightChannel.REMOTE_CONTROL, "input".bytes()))
+        inputsSent += input
+        return onSendInput?.invoke(input) ?: listOf(HiSightOutput.Send(HiSightChannel.REMOTE_CONTROL, "input".bytes()))
     }
 
     override fun shutdown(): List<HiSightOutput> {

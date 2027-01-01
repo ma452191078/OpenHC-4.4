@@ -1,7 +1,6 @@
 package io.github.gcbond.openhc.platform.wifi
 
 import android.annotation.SuppressLint
-import android.annotation.TargetApi
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -11,6 +10,7 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import androidx.annotation.RequiresApi
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -78,7 +78,7 @@ class WifiDirectGroupOwner(
     private val app: Context = context.applicationContext ?: context
     private val thread = HandlerThread("OpenHC-Direct").also { it.start() }
     private val handler = Handler(thread.looper)
-    private val random = SecureRandom().asKotlinRandom()
+    private val random = newGroupRandom()
 
     // ---------------------------------------------------------------- 以下只在工作线程上访问
 
@@ -94,7 +94,7 @@ class WifiDirectGroupOwner(
     private var name = ""
     private var pass = ""
     private var deadline = 0L
-    private var cellular: ConnectivityManager.NetworkCallback? = null
+    private var cellular: CellularHold? = null
     private val poll = Runnable { pollGroup() }
     private val watch = Runnable { watchGroup() }
 
@@ -163,7 +163,6 @@ class WifiDirectGroupOwner(
         }
     }
 
-    @TargetApi(Build.VERSION_CODES.Q)
     private fun attempt(i: Int) {
         if (stopped) return
         if (i >= plan.size) return fail("试过的频率都没建成直连组（经过见日志）")
@@ -181,7 +180,9 @@ class WifiDirectGroupOwner(
             override fun onFailure(reason: Int) = onCreateRejected(reason)
         }
         try {
-            if (frequency == null) {
+            // 带 WifiP2pConfig 的三参 createGroup 是 API 29 才有的重载，API 18～28 调它会抛 NoSuchMethodError；
+            // 低版本或未指定频率直接用 API 16 的两参 createGroup（配置里的反射 branch 只在 >=29 之外保留兼容）。
+            if (frequency == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                 m.createGroup(ch, listener)
             } else {
                 m.createGroup(ch, config(frequency), listener)
@@ -208,7 +209,6 @@ class WifiDirectGroupOwner(
      * MHz。组名、口令由系统定、建好后在 [ready] 里读回。反射写不进去就当没指定频率（交给系统选）；建组被拒时
      * [attempt] 现成的换频重试会一路落到 plan 末位的 null（无频率分支）。
      */
-    @TargetApi(Build.VERSION_CODES.Q)
     private fun config(frequency: Int): WifiP2pConfig =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             WifiP2pConfig.Builder()
@@ -231,7 +231,6 @@ class WifiDirectGroupOwner(
      * 只能反射试读，读不到按 0（未知）——[pollGroup] 把 0 当「缺频率」等超时换频，老系统上直连腿止步于此
      * （连接串要一个真实可用的频率，21～28 读不到，见任务的核对报告）。
      */
-    @TargetApi(Build.VERSION_CODES.Q)
     private fun groupFrequency(group: WifiP2pGroup?): Int = try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) group?.frequency ?: 0
         else group?.let { WifiP2pGroup::class.java.getMethod("getFrequency").invoke(it) as? Int ?: 0 } ?: 0
@@ -258,7 +257,6 @@ class WifiDirectGroupOwner(
         handler.postDelayed({ attempt(nextIndex) }, RETRY_GAP_MS)
     }
 
-    @TargetApi(Build.VERSION_CODES.Q)
     private fun pollGroup() {
         if (stopped || stage != Stage.WAITING_GROUP) return
         groupInfo { group ->
@@ -411,37 +409,62 @@ class WifiDirectGroupOwner(
      * 要「改网络状态」权限（普通权限，清单里声明即可）。
      */
     private fun holdCellular() {
-        val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        val callback = object : ConnectivityManager.NetworkCallback() {}
-        try {
-            cm.requestNetwork(
-                NetworkRequest.Builder()
-                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build(),
-                callback,
-            )
-            cellular = callback
-            log("按住车机的蜂窝网络（免得 4G 退到后台后系统清掉直连上的连接）")
-        } catch (e: SecurityException) {
-            log("按不住车机的蜂窝网络（${describe(e)}）：有自带 4G 的车机上，直连可能在手机关热点约 30 秒后断开")
-        } catch (e: RuntimeException) {
-            log("按不住车机的蜂窝网络（${describe(e)}）")
+        releaseCellular()
+        // ConnectivityManager.NetworkCallback / requestNetwork 是 API 21+；低版本不加载 CellularHold 类，直接跳过。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            cellular = CellularHold()
         }
     }
 
     private fun releaseCellular() {
-        val callback = cellular ?: return
+        val hold = cellular ?: return
         cellular = null
-        try {
-            (app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)?.unregisterNetworkCallback(callback)
-        } catch (e: RuntimeException) {
-            // 放不掉也无妨：进程退出时系统会清掉。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) hold.close()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP)
+    private inner class CellularHold {
+        private val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        private var callback: ConnectivityManager.NetworkCallback? = null
+
+        init {
+            val manager = cm
+            if (manager != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {}
+                try {
+                    manager.requestNetwork(
+                        NetworkRequest.Builder()
+                            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                            .build(),
+                        cb,
+                    )
+                    callback = cb
+                    log("按住车机的蜂窝网络（免得 4G 退到后台后系统清掉直连上的连接）")
+                } catch (e: SecurityException) {
+                    log("按不住车机的蜂窝网络（${describe(e)}）：有自带 4G 的车机上，直连可能在手机关热点约 30 秒后断开")
+                } catch (e: RuntimeException) {
+                    log("按不住车机的蜂窝网络（${describe(e)}）")
+                }
+            }
+        }
+
+        fun close() {
+            val cb = callback ?: return
+            callback = null
+            try {
+                cm?.unregisterNetworkCallback(cb)
+            } catch (e: RuntimeException) {
+                // 放不掉也无妨：进程退出时系统会清掉。
+            }
         }
     }
 
+    @SuppressLint("TrulyRandom") // 已使用 SecureRandom（用于本地 P2P 热点口令），非密钥签名用途
+    private fun newGroupRandom() = SecureRandom().asKotlinRandom()
+
     private fun wifiEnabled(): Boolean = try {
-        (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled == true
+        (app.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.isWifiEnabled == true
     } catch (e: RuntimeException) {
         false
     }
@@ -452,7 +475,7 @@ class WifiDirectGroupOwner(
         // WifiInfo.getFrequency 是安卓 5.0 起的接口，低版本直接调会 NoSuchMethodError（Error，catch 不住）。
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return 0
         return try {
-            val info = (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
+            val info = (app.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
             if (info == null || info.ipAddress == 0) 0 else info.frequency.coerceAtLeast(0)
         } catch (e: RuntimeException) {
             0

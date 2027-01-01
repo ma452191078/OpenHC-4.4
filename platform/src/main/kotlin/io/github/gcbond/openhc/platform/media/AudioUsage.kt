@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
+import androidx.annotation.RequiresApi
 
 /**
  * 一路声音的用途：决定播放器音轨的 AudioAttributes（车机按它选音量档和输出路径），也是申请音频焦点的单位
@@ -38,6 +39,8 @@ class TrackAttributes(val attributes: AudioAttributes, val note: String)
  * [attributes]，播报时压低音乐靠的是焦点，不受这里影响。
  */
 // 故意传标准以外的内容类型：车机系统扩展的值，标准系统会抛异常并退回。
+// 调用方 PcmTrack 在 API 26+ 分支才调用；API 21 以下由 legacyStreamType() 承担。
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP)
 @SuppressLint("WrongConstant")
 fun AudioUsage.trackAttributes(): TrackAttributes {
     if (this != AudioUsage.NAVIGATION) return TrackAttributes(attributes(), "")
@@ -62,6 +65,7 @@ fun AudioUsage.trackAttributes(): TrackAttributes {
  * 音轨用的 AudioAttributes。提示与语音在安卓 8.0 起用 `USAGE_ASSISTANT`；更低的版本没有它，用
  * `USAGE_ASSISTANCE_SONIFICATION`。
  */
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP) // 调用方 AudioFocusController 在 API 26+ 分支调用，低版本走旧 stream type 焦点
 fun AudioUsage.attributes(): AudioAttributes {
     val builder = AudioAttributes.Builder()
     when (this) {

@@ -126,6 +126,9 @@ class WirelessReceiverSession internal constructor(
     /** 当前候选通道连接/握手阶段的截止时间；连上后收紧为握手窗口。 */
     private var reconnectChannelDeadline: Long? = null
 
+    /** 当前正在尝试的候选 RFCOMM 通道号（诊断 InputDiscarded 时标出来源候选，便于定位串包）。 */
+    private var reconnectCandidateChannel: Int? = null
+
     /** 当前控制连接是否已完成 Nearby 握手（握手前的断连/超时用于换下一个候选通道）。 */
     private var nearbyHandshakeDone = false
 
@@ -512,7 +515,15 @@ class WirelessReceiverSession internal constructor(
                 is BluetoothOutput.AuthChannelRejected -> onReconnectDeclined(o.status, nowMillis, out)
                 BluetoothOutput.PeerBusy ->
                     finish(WirelessEndReason.Failed(WirelessStep.PHONE_JOIN, "手机回了忙"), nowMillis, out)
-                is BluetoothOutput.Note -> diag(SessionLayer.NEARBY, o.text, out)
+                is BluetoothOutput.Note -> {
+                    val candidate = reconnectCandidateChannel
+                    val text = if (candidate != null && o.text.contains("InputDiscarded")) {
+                        "${o.text}（当前候选 RFCOMM 通道 $candidate）"
+                    } else {
+                        o.text
+                    }
+                    diag(SessionLayer.NEARBY, text, out)
+                }
             }
         }
     }
@@ -591,15 +602,19 @@ class WirelessReceiverSession internal constructor(
         nearbyHandshakeDone = false
         reconnectDeadline = null
         reconnectChannelDeadline = nowMillis + RECONNECT_CHANNEL_CONNECT_MILLIS
+        // 先关旧候选（置 CLOSED、输出 RfcommClose 排在 Connect 之前），再清掉旧 nearby 实例（含分帧缓冲），新建独立 Endpoint。
+        // 旧 endpoint 留在 endpoints 表里但状态已是 CLOSED，旧 socket 迟到的 onData/onConnected/onClosed/onIoError 全部忽略。
         close(control, out)
         nearby = null
         val ep = newEndpoint(WirelessChannel.BLUETOOTH_CONTROL, listener = false)
         control = ep
         val channel = RECONNECT_CANDIDATE_CHANNELS[nextIndex]
+        reconnectCandidateChannel = channel
         diag(SessionLayer.NEARBY, "主动回连试 RFCOMM 通道 $channel（候选 ${nextIndex + 1}/${RECONNECT_CANDIDATE_CHANNELS.size}）", out)
         out.add(
             WirelessAction.ConnectRfcomm(
                 ep.id, WirelessChannel.BLUETOOTH_CONTROL, target.address, NearbySession.BLUETOOTH_SERVICE_UUID, channel,
+                sdpFallback = false,
             ),
         )
         return true
@@ -943,8 +958,8 @@ class WirelessReceiverSession internal constructor(
         "WirelessReceiverSession(已结束=$ended, 认证=$authSucceeded, 频率=$negotiatedFrequency, WiFi 已接上=$phoneOnWifi)"
 
     companion object {
-        /** 车机主动回连的候选 RFCOMM 通道（4.4 手机 FE35 常见在 7/8/9/10 一带，含相邻通道容错）。 */
-        val RECONNECT_CANDIDATE_CHANNELS = intArrayOf(7, 8, 9, 10, 11, 6, 12, 5, 13, 14)
+        /** 车机主动回连的候选 RFCOMM 通道：优先 7/8（控制常见与认证 8 相邻），再优先试 6，其余邻近值兜底。 */
+        val RECONNECT_CANDIDATE_CHANNELS = intArrayOf(7, 8, 6, 9, 10, 11, 12, 5, 13, 14)
         private const val RECONNECT_CHANNEL_CONNECT_MILLIS = 8_000L
         private const val RECONNECT_CHANNEL_HANDSHAKE_MILLIS = 3_000L
 

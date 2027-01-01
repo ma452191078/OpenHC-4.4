@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
+import androidx.annotation.RequiresApi
 import java.io.Closeable
 
 /**
@@ -65,6 +66,7 @@ class MediaKeySession(context: Context, tag: String, private val listener: Liste
     /**
      * 21+ 的实现：framework 的 MediaSession。原实现原样搬进来，一条逻辑没改。
      */
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP) // 仅在 init 的 SDK_INT >= LOLLIPOP 分支创建
     private inner class ModernSession(context: Context, tag: String) : Closeable {
         private val session = MediaSession(context, tag)
 
@@ -75,7 +77,11 @@ class MediaKeySession(context: Context, tag: String, private val listener: Liste
             session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
             session.setPlaybackState(
                 PlaybackState.Builder()
-                    .setActions(ACTIONS)
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP,
+                    )
                     .setState(PlaybackState.STATE_PLAYING, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
                     .build(),
             )
@@ -187,11 +193,7 @@ class MediaKeySession(context: Context, tag: String, private val listener: Liste
     }
 
     companion object {
-        private const val ACTIONS = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
-            PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_STOP
-
-        /** 4.4 fork：旧路径声明支持的控制键，同 [ACTIONS] 对齐（常量编译期内联，4.4 上不加载 PlaybackState）。 */
+        /** 4.4 fork：旧路径声明支持的控制键，与 ModernSession 中 PlaybackState 动作集对齐（RemoteControlClient 常量编译期内联）。 */
         private const val TRANSPORT_FLAGS = RemoteControlClient.FLAG_KEY_MEDIA_PLAY or
             RemoteControlClient.FLAG_KEY_MEDIA_PAUSE or RemoteControlClient.FLAG_KEY_MEDIA_PLAY_PAUSE or
             RemoteControlClient.FLAG_KEY_MEDIA_NEXT or RemoteControlClient.FLAG_KEY_MEDIA_PREVIOUS or

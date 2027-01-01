@@ -48,6 +48,7 @@ internal object DiagnosticsUploader {
     /** 取件码的字符表：大写字母和数字，去掉容易看混的 0/O、1/I/L（车主念给开发者听不出错）。 */
     private const val CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
     private const val CODE_LENGTH = 6
+    @android.annotation.SuppressLint("TrulyRandom") // 已使用 SecureRandom；用于 6 位诊断取件码（非密钥），仅在文件命名中防猜用
     private val random = SecureRandom()
 
     sealed class Result {

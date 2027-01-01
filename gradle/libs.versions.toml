@@ -17,8 +17,8 @@ bouncycastle = "1.79"
 # 5.0 无线恢复：配对二维码生成用（zxing-core 纯 Java 无 API 门槛，上游本来就有）。
 zxing = "3.5.3"
 animalsniffer = "2.0.1"
-# 核心模块要能跑在安卓 4.4 上：用安卓 API 19 签名检查有没有误用新版 JDK 接口。
-androidApi19Signature = "4.4.2_r4"
+# 核心模块最低支持安卓 4.3（API 18）：统一用安卓 API 18 签名检查有没有误用 4.3 上没有的 JDK 接口。
+androidApi18Signature = "4.3.1_r3"
 
 [libraries]
 kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -29,10 +29,11 @@ bouncycastle-tls = { group = "org.bouncycastle", name = "bctls-jdk18on", version
 # 5.0 无线恢复：配对二维码（QR_CODE，纠错 M），坐标 com.google.zxing:core。
 zxing = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-annotation = { module = "androidx.annotation:annotation", version = "1.6.0" }
 androidx-multidex = { group = "androidx.multidex", name = "multidex", version.ref = "multidex" }
 kotlin-test = { group = "org.jetbrains.kotlin", name = "kotlin-test", version.ref = "kotlin" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
-android-api19-signature = { group = "net.sf.androidscents.signature", name = "android-api-level-19", version.ref = "androidApi19Signature" }
+android-api18-signature = { group = "net.sf.androidscents.signature", name = "android-api-level-18", version.ref = "androidApi18Signature" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

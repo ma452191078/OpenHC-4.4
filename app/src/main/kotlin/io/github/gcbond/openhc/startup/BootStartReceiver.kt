@@ -42,6 +42,7 @@ class BootStartReceiver : BroadcastReceiver() {
 internal class BootLaunchWatch(
     private val app: Context,
     private val pending: BroadcastReceiver.PendingResult?,
+    private val surfaceOnly: Boolean = false,
 ) : Application.ActivityLifecycleCallbacks {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -49,6 +50,7 @@ internal class BootLaunchWatch(
     private val atMillis = System.currentTimeMillis()
     private val sinceBootMillis = SystemClock.elapsedRealtime()
     private val installStamp = BootStart.installedAtMillis(app)
+    private var surfaceOnlyMode = surfaceOnly
     private var inFront = false
     private var everShown = false
     private var retried = false
@@ -56,9 +58,28 @@ internal class BootLaunchWatch(
     private var done = false
 
     fun start() {
+        val wireless = (app as? OpenHcApp)?.wirelessIfCreated
+        val wirelessActive = wireless?.isActive == true
         val kind = if (BootStartPolicy.isFreshBoot(sinceBootMillis)) "系统刚启动" else "系统已运行 ${sinceBootMillis / 60_000} 分钟"
         val overlay = BootStart.canDrawOverlays(app)
-        Log.i(BootStart.TAG, "收到开机广播（$kind），打开界面；悬浮窗权限：${if (overlay) "有" else "没有"}，安卓 API ${Build.VERSION.SDK_INT}")
+        when (BootStartPolicy.onBootBroadcast(sinceBootMillis, wirelessActive)) {
+            BootAction.IGNORE -> {
+                Log.i(BootStart.TAG, "忽略运行中重发的开机广播，无线状态=${wireless?.state?.value?.phase}")
+                done = true
+                releaseBroadcast()
+                return
+            }
+            BootAction.SURFACE_ONLY -> {
+                surfaceOnlyMode = true
+                Log.i(
+                    BootStart.TAG,
+                    "收到开机广播（$kind）：只把界面带到前台显示状态，不自动开始有线、不抢占无线（无线活动=$wirelessActive）；悬浮窗权限：${if (overlay) "有" else "没有"}",
+                )
+            }
+            BootAction.START_WIRED -> {
+                Log.i(BootStart.TAG, "收到开机广播（$kind），打开界面；悬浮窗权限：${if (overlay) "有" else "没有"}，安卓 API ${Build.VERSION.SDK_INT}")
+            }
+        }
         // 先记一笔：进程之后被收掉的话，设置页至少知道开机广播送到了。
         record(BootOutcome.PENDING)
         application?.registerActivityLifecycleCallbacks(this)
@@ -70,7 +91,7 @@ internal class BootLaunchWatch(
     }
 
     private fun open(): Boolean = try {
-        app.startActivity(BootStart.launchIntent(app))
+        app.startActivity(if (surfaceOnlyMode) BootStart.surfaceIntent(app) else BootStart.launchIntent(app))
         true
     } catch (e: RuntimeException) {
         Log.e(BootStart.TAG, "打开界面失败", e)

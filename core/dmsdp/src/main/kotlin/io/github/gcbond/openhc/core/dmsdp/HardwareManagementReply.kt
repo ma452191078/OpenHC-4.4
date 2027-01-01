@@ -27,7 +27,19 @@ internal class HardwareManagementReply(
     private var featureReplied = false
     private var networkReplied = false
 
-    data class Outcome(val reply: Pair<String, ByteArray>?, val recognized: Boolean)
+    /**
+     * 普通类实现值语义，不用 data class：Kotlin 为 Boolean 生成的 hashCode() 会调 `Boolean.hashCode(boolean)`，
+     * 该方法在 Android 4.3/4.4（API 18/19）上均不存在（AnimalSniffer 违规）。1231/1237 与 `Boolean.hashCode` 的返回值一致，
+     * 相等性与哈希契约保持不变。
+     */
+    class Outcome(val reply: Pair<String, ByteArray>?, val recognized: Boolean) {
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is Outcome && reply == other.reply && recognized == other.recognized)
+
+        override fun hashCode(): Int = 31 * (reply?.hashCode() ?: 0) + if (recognized) 1231 else 1237
+
+        override fun toString(): String = "Outcome(reply=$reply, recognized=$recognized)"
+    }
 
     /**
      * 处理一条硬件管理查询：[Outcome.reply] 为本次要回发的报文（无需回发为 null）；

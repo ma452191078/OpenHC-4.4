@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import io.github.gcbond.openhc.OpenHcApp
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.update.ReleaseInfo
 
@@ -137,6 +138,30 @@ internal class UpdateOverlay private constructor(context: Context) : LinearLayou
             overlay.card.addView(overlay.progressText)
             overlay.buttons(
                 Triple(context.getString(R.string.update_cancel_download), false, onCancel),
+            )
+            return overlay
+        }
+
+        /**
+         * 安装包已下载并校验通过、等待安装（如投屏中暂缓拉起安装器）：
+         * 提示文案 + 立即安装（默认调 UpdateManager.installNow）+ 关闭。
+         */
+        fun readyToInstall(
+            context: Context,
+            message: CharSequence = context.getString(R.string.update_ready_deferred),
+            projectionActive: Boolean = (context.applicationContext as? OpenHcApp)?.updater?.projectionActive == true,
+            onInstallNow: () -> Unit = { (context.applicationContext as? OpenHcApp)?.updater?.installNow() },
+            onClose: () -> Unit,
+        ): UpdateOverlay {
+            val overlay = UpdateOverlay(context)
+            overlay.title(message)
+            overlay.buttons(
+                Triple(context.getString(R.string.update_close), false, onClose),
+                Triple(
+                    context.getString(if (projectionActive) R.string.update_install_now_interrupt else R.string.update_install_now),
+                    true,
+                    onInstallNow,
+                ),
             )
             return overlay
         }

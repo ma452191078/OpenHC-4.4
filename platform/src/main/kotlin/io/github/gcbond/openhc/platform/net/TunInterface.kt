@@ -1,6 +1,8 @@
 package io.github.gcbond.openhc.platform.net
 
+import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -24,6 +26,7 @@ internal interface TunHandle : PacketTunnel, Closeable
  * 不能靠关 TUN 描述符来叫醒读线程：别的线程阻塞在读上时关描述符叫不醒它，描述符号还可能马上被系统复用。
  * 所以停止的顺序是：[wakeup] → 等读线程退出 → [close]。
  */
+@RequiresApi(Build.VERSION_CODES.LOLLIPOP) // 仅由 VpnTunnel 在 SDK_INT >= 21 分支实例化；低版本用 TunInterface19
 internal class TunInterface(private val descriptor: ParcelFileDescriptor) : TunHandle {
 
     private val fd: FileDescriptor = descriptor.fileDescriptor

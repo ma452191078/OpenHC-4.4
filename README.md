@@ -1,10 +1,10 @@
 # OpenHC 4.4
 
-**开源的 HiCar 车机端（Android 4.4 分支）。** 装在安卓车机上，华为手机无线投屏到车机屏幕。
+**开源的 HiCar 车机端（Android 4.3+ 分支，主力适配 Android 4.4）。** 装在安卓车机上（最低支持 Android 4.3 / API 18），华为手机无线投屏到车机屏幕。
 
 [下载安装包](https://github.com/ma452191078/OpenHC-4.4/releases/latest) · [更新记录](CHANGELOG.md) · [报告问题](https://github.com/ma452191078/OpenHC-4.4/issues) · [从源码构建](#构建)
 
-> 这是 [OpenHC](https://github.com/GGBondLab/OpenHC) 的 Android 4.4 适配分支，面向 API 19 起的老车机（如吉利 ECARX CS11 / Android 4.4.3）。
+> 这是 [OpenHC](https://github.com/GGBondLab/OpenHC) 的 Android 4.4 适配分支，最低支持 Android 4.3（API 18）及以上车机（主力测试目标为 Android 4.4，如吉利 ECARX CS11 / Android 4.4.3）。
 > 主线功能以无线投屏为主，有线连接默认隐藏。其他品牌车机、非纯血鸿蒙手机上的问题，作者没有设备，无法复现和修复；欢迎有能力的朋友自己调试，提交修复。
 
 ## 0.0.7
@@ -12,7 +12,7 @@
 装在**车机**上，不是手机上。不需要 root、ADB、系统签名，不依赖车机自带的 HiCar，不用注册账号，不连任何服务器。
 车机要允许安装 APK。
 
-- **无线**：车机安卓 4.4 起。打开应用直接显示二维码，手机扫码连接；连成功过一次后，上车自动回连。
+- **无线**：车机安卓 4.3 起（最低 API 18）。打开应用直接显示二维码，手机扫码连接；连成功过一次后，上车自动回连。
 - **有线**：默认隐藏，可在 设置 → 连接方式 里启用；手机需关闭「USB 调试」。
 - **手机**：带 HiCar 的华为或荣耀手机（作者只在纯血鸿蒙手机上测试过）。
 

@@ -94,6 +94,24 @@ class BootStartPolicyTest {
     }
 
     @Test
+    fun resentBootNeverPreemptsActiveWirelessOrStartsWired() {
+        // 冷启动 30 秒内、无线空闲：允许自动开始。
+        assertEquals(BootAction.START_WIRED, BootStartPolicy.onBootBroadcast(30_000L, wirelessActive = false))
+        assertTrue(BootStartPolicy.shouldPreemptWirelessForBoot(30_000L, wirelessActive = false))
+
+        // 运行 20 分钟后重发 BOOT：无线投屏中直接忽略；无线空闲也只展示界面，不启动有线。
+        val twentyMin = 20 * 60_000L
+        assertEquals(BootAction.IGNORE, BootStartPolicy.onBootBroadcast(twentyMin, wirelessActive = true))
+        assertEquals(BootAction.SURFACE_ONLY, BootStartPolicy.onBootBroadcast(twentyMin, wirelessActive = false))
+        assertFalse(BootStartPolicy.shouldPreemptWirelessForBoot(twentyMin, wirelessActive = true))
+        assertFalse(BootStartPolicy.shouldPreemptWirelessForBoot(twentyMin, wirelessActive = false))
+
+        // 即使在冷启动窗口内，已有无线会话在进行也绝不抢占无线去走有线。
+        assertEquals(BootAction.SURFACE_ONLY, BootStartPolicy.onBootBroadcast(40_000L, wirelessActive = true))
+        assertFalse(BootStartPolicy.shouldPreemptWirelessForBoot(40_000L, wirelessActive = true))
+    }
+
+    @Test
     fun recordRoundTrips() {
         for (outcome in BootOutcome.entries) {
             val record = BootRecord(atMillis = 1_700_000_000_000L, sinceBootMillis = 12_345L, outcome = outcome, installStamp = 1_600_000_000_000L)

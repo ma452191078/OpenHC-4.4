@@ -5,10 +5,12 @@ import io.github.gcbond.openhc.core.auth.ServiceId
 import io.github.gcbond.openhc.core.auth.TrustedPeer
 import io.github.gcbond.openhc.core.common.identity.AuthServiceIdentity
 import java.io.IOException
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -22,6 +24,15 @@ class FileTrustStoreTest {
     private val service = ServiceId.of(AuthServiceIdentity("org.example.auth", "EXAMPLE"))
     private val carId = "0123456789ABCDEF".toByteArray(Charsets.US_ASCII)
     private val phoneId = "FEDCBA9876543210".toByteArray(Charsets.US_ASCII)
+
+    @BeforeTest
+    fun requirePosixFileSystem() {
+        // 信任库依赖 0600/0700 POSIX 权限；Windows 文件系统不支持时跳过（Linux CI 仍全量执行）。
+        org.junit.Assume.assumeTrue(
+            "当前文件系统不支持 POSIX 权限，跳过信任库权限测试",
+            FileSystems.getDefault().supportedFileAttributeViews().contains("posix"),
+        )
+    }
 
     @AfterTest
     fun cleanUp() {

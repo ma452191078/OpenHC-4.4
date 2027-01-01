@@ -72,6 +72,8 @@ sealed class WirelessAction : WirelessOutput {
         val address: String,
         val uuid: UUID,
         val rfcommChannel: Int?,
+        /** 直连失败后是否允许退回 SDP；主动回连的控制候选通道传 false，认证子通道默认 true。 */
+        val sdpFallback: Boolean = true,
     ) : WirelessAction() {
         override fun toString() = "ConnectRfcomm(${channel.label}, ${rfcommChannel?.let { "通道 $it" } ?: "按 SDP"}，地址不显示)"
     }

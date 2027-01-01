@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.KeyEvent
@@ -542,6 +543,19 @@ class MainActivity : Activity() {
                 dismissDownloadProgress()
                 Toast.makeText(this, R.string.update_install_started, Toast.LENGTH_SHORT).show()
             }
+            UpdatePhase.READY_TO_INSTALL -> {
+                dismissDownloadProgress()
+                // 投屏中绝不弹安装浮层；不在投屏屏时提示已就绪，车主可点「立即安装」或稍后手动装。
+                if (screen != Screen.PROJECTION) {
+                    showUpdateOverlay(
+                        UpdateOverlay.readyToInstall(
+                            this,
+                            message = getString(value.messageRes ?: R.string.update_ready_deferred),
+                            onClose = { dismissUpdateOverlay() },
+                        ),
+                    )
+                }
+            }
             UpdatePhase.FAILED -> showUpdateFailure(value)
             else -> dismissDownloadProgress()
         }
@@ -678,6 +692,14 @@ class MainActivity : Activity() {
 
     /** 走启动链:先让无线让位,再过权限,最后按模式交 VPN 授权,派给控制器。 */
     private fun requestStart(kind: StartKind) {
+        // 开机广播来源的自动开始只有「真实冷启动且无线空闲」才允许；运行中重发的 BOOT 绝不抢占无线、不弹 VPN。
+        if (kind == StartKind.BOOT) {
+            val wirelessActive = wireless?.isActive == true
+            if (!BootStartPolicy.shouldPreemptWirelessForBoot(SystemClock.elapsedRealtime(), wirelessActive)) {
+                Log.i(TAG, "忽略开机来源的启动请求（无线活动=$wirelessActive，系统已运行 ${SystemClock.elapsedRealtime() / 60_000} 分钟），不打断无线")
+                return
+            }
+        }
         // 两种连接同时只能有一种：无线正在进行（投屏中）也先停掉——插线、点开始都是有意的切换；
         // 无线只是扫码等待里时不算挡，由下面的让位逻辑处理。
         wireless?.takeIf { it.blocksWired }?.let {
@@ -714,6 +736,12 @@ class MainActivity : Activity() {
     /** 权限步走完:VPN 授权(经典 startActivityForResult,结果在 onActivityResult)。 */
     private fun continueStart() {
         val kind = pendingStart ?: return
+        // 无线已恢复活动（如等权限期间手机连上）时，BOOT 不再继续走有线 VPN 授权或抢占。
+        if (kind == StartKind.BOOT && wireless?.isActive == true) {
+            pendingStart = null
+            Log.i(TAG, "开机等权限期间无线已活动，取消本次 BOOT 有线启动与 VPN 检查")
+            return
+        }
         // 开始连接一般不问 VPN 授权：有线在没有授权时会自己改走用户态协议栈（不建 TUN、不需要任何特权），
         // 功能一样，没必要为了这件事打断用户。
         // 例外是设置里选了「总是 TUN」：那一档没有授权就完全连不上（用户明确要 TUN，不能偷偷降级），

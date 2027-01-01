@@ -31,6 +31,7 @@ import io.github.gcbond.openhc.core.session.SessionEvent
 import io.github.gcbond.openhc.core.session.SessionOutput
 import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
+import io.github.gcbond.openhc.hicar.HicarMetadataPolicy
 import io.github.gcbond.openhc.input.MediaKeys
 import io.github.gcbond.openhc.platform.media.VideoDecoder
 import io.github.gcbond.openhc.platform.net.NtbPort
@@ -65,6 +66,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 /**
@@ -150,6 +153,19 @@ class ConnectionController(context: Context) {
     private val gate = ReplugGate(REPLUG_ABSENT_MS)
     private var gatePolling = false
 
+    /** 未发 carInfo 前瞬时失败的有界重试计数与受管延时任务（用户停止/新插线/手动开始时取消或清零）。 */
+    private var preCarRetryCount = 0
+    private var preCarRetry: Runnable? = null
+
+    /** 有线音频死软恢复的连续重试次数：仅在收到新的可播放音频包或用户手动重开时清零，防「有画面没声音」高频死循环。 */
+    private var wiredAudioRecoveryStreak = 0
+    private var lastSeenWiredAudioAt = 0L
+
+    /** 串行收尾后台线程：避免 SocketRunner.close()（最长约 6s）阻塞调度线程。 */
+    private val teardownExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OpenHC-Wired-Teardown").apply { isDaemon = true }
+    }
+
     /** 发触摸用，主线程读。 */
     @Volatile
     private var inputTarget: Attempt? = null
@@ -162,6 +178,9 @@ class ConnectionController(context: Context) {
 
     /** 首页「开始」。 */
     fun start() = post {
+        cancelPreCarRetry()
+        preCarRetryCount = 0
+        wiredAudioRecoveryStreak = 0
         stoppedWhilePlugged = false
         onStartRequest(StartTrigger.BUTTON)
     }
@@ -169,7 +188,12 @@ class ConnectionController(context: Context) {
     /** 应用被「设备接入」拉起（插线）。手机重新枚举也会走到这里，按 [StartPolicy] 忽略。 */
     fun onUsbAttached() = post {
         // 闸门关着时的「接入」多半是手机切换模式的重新枚举（例如用户点了停止之后手机退回普通状态），不算重新插线。
-        if (gateOpen()) stoppedWhilePlugged = false
+        if (gateOpen()) {
+            stoppedWhilePlugged = false
+            preCarRetryCount = 0
+            wiredAudioRecoveryStreak = 0
+            cancelPreCarRetry()
+        }
         onStartRequest(StartTrigger.USB_ATTACH)
     }
 
@@ -212,6 +236,9 @@ class ConnectionController(context: Context) {
     /** 等拔线重插时，用户坚持马上再试（例如手机其实已经换过）。 */
     fun retryNow() = post {
         if (attempt != null) return@post
+        cancelPreCarRetry()
+        preCarRetryCount = 0
+        wiredAudioRecoveryStreak = 0
         gate.disarm()
         connectionWanted = true
         beginAttempt()
@@ -234,6 +261,7 @@ class ConnectionController(context: Context) {
     /** 首页「停止」：本次连接按顺序收尾，不再自动重连。 */
     fun stop() = post {
         connectionWanted = false
+        cancelPreCarRetry()
         // 手机还插着时用户点了停止：这次插入不再自动开始，拔下重插（或点开始）再说。
         stoppedWhilePlugged = phonePresent()
         val current = attempt
@@ -255,6 +283,8 @@ class ConnectionController(context: Context) {
     /** 用户确认清除损坏的配对记录：把文件改名留存，然后重新开始。 */
     fun resetTrustStoreAndStart() = post {
         if (attempt != null) return@post
+        cancelPreCarRetry()
+        preCarRetryCount = 0
         try {
             FileTrustStore.setAside(trustDir, System.currentTimeMillis())?.let {
                 Log.w(TAG, "损坏的配对记录已改名留存为 ${it.name}，之后手机要重新配对")
@@ -336,6 +366,7 @@ class ConnectionController(context: Context) {
     fun onServiceStartFailed(message: String) = post {
         wantsForeground = false
         connectionWanted = false
+        cancelPreCarRetry()
         val current = attempt
         if (current == null) {
             block(Notice.StartFailed(message))
@@ -352,6 +383,7 @@ class ConnectionController(context: Context) {
         Log.w(TAG, "前台服务被系统结束，停止连接")
         wantsForeground = false
         connectionWanted = false
+        cancelPreCarRetry()
         val current = attempt
         apply(ConnectionSignal.StopRequested)
         if (current != null) {
@@ -452,6 +484,8 @@ class ConnectionController(context: Context) {
         val grace = UsbAutoConnectPolicy.permissionGraceMs(UsbAutoConnect.isEnabled(app), settings.usbAttachAccepted)
         val current = Attempt(++attemptCounter, identity, config, grace, resumePort)
         attempt = current
+        lastSeenWiredAudioAt = 0L
+        watchWiredAudioFlow(current)
         inputTarget = current
         droppedNoTarget.set(false)
         droppedNotReady.set(false)
@@ -493,6 +527,7 @@ class ConnectionController(context: Context) {
     private fun block(notice: Notice) {
         Log.w(TAG, "不能开始：$notice")
         connectionWanted = false
+        cancelPreCarRetry()
         apply(ConnectionSignal.Blocked(notice))
         releaseForeground()
     }
@@ -526,7 +561,11 @@ class ConnectionController(context: Context) {
             app, id,
             mediaFocusChanged = { held -> MediaKeys.mediaFocus(keys, held) },
             tellPhone = { change -> post { session.sendAudioFocus(change) } },
+            onChannelSuspect = { consecutive -> onAudioChannelSuspect(this@Attempt, consecutive) },
         )
+
+        /** 本轮 teardown 是「音频死原地软恢复」触发的：静默断 socket（不发 TEARDOWN）并临时豁免物理拔插闸门。 */
+        var softAudioRecovering = false
 
         /** 车机麦克风入口：麦克风回调在协议线程上，采到的声音经执行器投回协议线程送出；收尾时同样在执行器停下之后关。 */
         val mic: MicInput = MicInput(app, id)
@@ -720,24 +759,17 @@ class ConnectionController(context: Context) {
      */
     private fun requestHiCarMetadata(current: Attempt) = requestHiCarMetadata(current, 0)
 
-    private fun metadataRequestDelayMs(step: Int): Long = when (step) {
-        0 -> 0L
-        1 -> 2_000L
-        2 -> 5_000L
-        else -> 15_000L
-    }
-
     private fun requestHiCarMetadata(current: Attempt, step: Int) {
-        if (step >= HICAR_METADATA_MAX_ATTEMPTS) return
+        if (!HicarMetadataPolicy.shouldRequest(step)) return
         handler.postDelayed({
             if (current.metadataGranted || current.tearingDown || attempt !== current) return@postDelayed
-            val request = hicarMetadataRequest(current.identity.host.fullModel)
-            for (module in HICAR_METADATA_MODULES) {
-                Log.i(TAG, "第 ${current.id} 次连接：请求 HiCar 元数据能力（module=$module type=514，第 ${step + 1} 次），原文=${String(request, Charsets.UTF_8)}")
-                current.post { current.session.sendDeviceData(module, HICAR_TYPE_METADATA_ABILITY, request) }
+            val request = HicarMetadataPolicy.requestPayload(current.identity.host.fullModel)
+            for (module in HicarMetadataPolicy.MODULES) {
+                Log.i(TAG, "第 ${current.id} 次连接：请求 HiCar 元数据能力（module=$module type=${HicarMetadataPolicy.TYPE_METADATA_ABILITY}，第 ${step + 1} 次）")
+                current.post { current.session.sendDeviceData(module, HicarMetadataPolicy.TYPE_METADATA_ABILITY, request) }
             }
             requestHiCarMetadata(current, step + 1)
-        }, metadataRequestDelayMs(step))
+        }, HicarMetadataPolicy.delayMs(step))
     }
 
     private fun startWired(current: Attempt, port: Int) {
@@ -882,39 +914,46 @@ class ConnectionController(context: Context) {
         }
     }
 
-    /** 按顺序收尾，见类注释。可重复调用。 */
+    /**
+     * 按顺序收尾（非阻塞两段式）：调度线程立即置 tearingDown，关闭 runner/音频/解码器等阻塞动作在后台串行执行，
+     * 完成后再回调度线程执行 LINK_DRAIN 与 maybeFinish。避免收尾占住调度线程导致停止/插拔回调排队数秒。
+     */
     private fun teardown(current: Attempt) {
         if (current.tearingDown) return
         current.tearingDown = true
         current.inputReady = false
-        // 连接结束：仪表盘上由本应用投放的导航卡片要撤掉，不能一直停在最后一次的状态。
         (app as? OpenHcApp)?.hicarMedia?.onConnectionEnded()
         MediaKeys.gone(current.keys)
-        // 1. 协议层：链路还在时 TEARDOWN 才发得出去；会话已经结束时立即返回，否则最多阻塞几秒。
-        // 用户态协议栈模式下真正在跑协议的是 usbRunner，要关它；runner 从未启动，close 会立即返回。
-        current.usbRunner?.close()
-        current.runner.close()
-        // 声音：执行器已经停了，不会再有音频回调。
-        current.audio.close()
-        current.mic.close()
-        // 2. 解码器：执行器已经停了，不会再有帧送进来。
-        current.sink.target = null
-        current.videoDecoder?.close()
-        current.videoDecoder = null
-        mutableDecoder.value = null
-        // 3. 有线链路：稍等一下，让 TEARDOWN 和关连接的包经 TUN、USB 发到手机，再停。
-        val wired = current.wired
-        if (wired != null && !current.wiredEnded) {
-            handler.postDelayed({ if (!current.wiredEnded) wired.stop() }, LINK_DRAIN_MS)
-            handler.postDelayed({
-                if (!current.finished && !current.wiredEnded) {
-                    Log.w(TAG, "有线会话 ${WIRED_STOP_TIMEOUT_MS / 1000} 秒内没有结束，不再等（下次开始可能报「已有有线会话」）")
-                    current.wiredEnded = true
-                    maybeFinish(current)
+        if (current.softAudioRecovering) apply(ConnectionSignal.StopRequested)
+        teardownExecutor.execute {
+            // 1. 协议层：软恢复用静默断链不发会话 TEARDOWN（手机留在 USB 网卡与 HiCar 态）；普通收尾走正常 session.stop。
+            // 用户态栈 UsbSocketRunner.close 本身就不发 session.stop 也不关底层 link，TUN 内核栈用 abandonAndClose。
+            current.usbRunner?.close()
+            if (current.softAudioRecovering) current.runner.abandonAndClose() else current.runner.close()
+            // 2. 声音、麦克风、解码器：执行器停后统一在后台线程释放。
+            current.audio.close()
+            current.mic.close()
+            current.sink.target = null
+            current.videoDecoder?.close()
+            current.videoDecoder = null
+            handler.post {
+                mutableDecoder.value = null
+                // 3. 有线链路：稍等让 TEARDOWN 和关连接包经 TUN、USB 发到手机再停（保持原有 drain 顺序与超时上限）。
+                val wired = current.wired
+                if (wired != null && !current.wiredEnded) {
+                    val drainMs = if (current.softAudioRecovering) 0L else LINK_DRAIN_MS
+                    handler.postDelayed({ if (!current.wiredEnded) wired.stop() }, drainMs)
+                    handler.postDelayed({
+                        if (!current.finished && !current.wiredEnded) {
+                            Log.w(TAG, "有线会话 ${WIRED_STOP_TIMEOUT_MS / 1000} 秒内没有结束，不再等（下次开始可能报「已有有线会话」）")
+                            current.wiredEnded = true
+                            maybeFinish(current)
+                        }
+                    }, WIRED_STOP_TIMEOUT_MS)
                 }
-            }, WIRED_STOP_TIMEOUT_MS)
+                maybeFinish(current)
+            }
         }
-        maybeFinish(current)
     }
 
     private fun maybeFinish(current: Attempt) {
@@ -937,9 +976,36 @@ class ConnectionController(context: Context) {
         val authNotTrusted = (cause as? EndCause.Session)?.reason.let {
             it is EndReason.AuthFailed && it.failure === AuthFailure.NotTrusted
         }
-        val keepConnecting = connectionWanted && current.replugRequired && cause !is EndCause.UserStop && !authNotTrusted
+        val softDelayMs = WiredAudioRecoveryPolicy.takeIf {
+            it.shouldScheduleSoftRetry(
+                softRecovering = current.softAudioRecovering,
+                causeIsUserStop = cause is EndCause.UserStop,
+                authNotTrusted = authNotTrusted,
+                connectionWanted = connectionWanted,
+                stoppedWhilePlugged = stoppedWhilePlugged,
+                retriesDone = wiredAudioRecoveryStreak,
+            )
+        }?.nextDelayMsOrNull(wiredAudioRecoveryStreak)
+        // 仅在本轮软重试确实排得出来时才豁免物理拔插闸门；3 次耗尽或用户停止则自然回退正常 ReplugGate。
+        val softGateWaived = current.softAudioRecovering && softDelayMs != null
+        val effectiveReplug = current.replugRequired && !softGateWaived
+        val keepConnecting = connectionWanted && effectiveReplug && cause !is EndCause.UserStop && !authNotTrusted
+        // 未发 carInfo 的早期瞬时失败（非音频软恢复路径）按 2/5/10s 有界退避自动重试。
+        val preCarDelayMs = if (!current.softAudioRecovering) {
+            WiredPreCarRetryPolicy.takeIf {
+                it.shouldSchedule(
+                    replugRequired = current.replugRequired,
+                    causeIsUserStop = cause is EndCause.UserStop,
+                    authNotTrusted = authNotTrusted,
+                    connectionWanted = connectionWanted,
+                    stoppedWhilePlugged = stoppedWhilePlugged,
+                    retriesDone = preCarRetryCount,
+                )
+            }?.nextDelayMsOrNull(preCarRetryCount)
+        } else null
+        val softResumePort = current.config.controlPort
         // 等切换时已经拔下够久：不用再等拔线重插。
-        val replugPending = current.replugRequired && !current.replugSatisfied && !authNotTrusted
+        val replugPending = effectiveReplug && !current.replugSatisfied && !authNotTrusted
         Log.i(
             TAG,
             "第 ${current.id} 次连接已收尾：$cause；" + when {
@@ -952,17 +1018,87 @@ class ConnectionController(context: Context) {
         // 这次连接彻底结束了：待接管的端口不再有效（手机那边也会自己退回普通状态）。
         settings.pendingControlPort = 0
         if (replugPending) gate.arm(SystemClock.elapsedRealtime(), phonePresent())
-        if (!keepConnecting) connectionWanted = false
-        apply(ConnectionSignal.AttemptFinished(cause, replugPending, keepConnecting))
+        if (!keepConnecting && preCarDelayMs == null && softDelayMs == null) connectionWanted = false
+        apply(ConnectionSignal.AttemptFinished(cause, replugPending, keepConnecting || softDelayMs != null))
         if (!keepConnecting) {
-            releaseForeground()
+            // 有排队的退避重试时留住前台服务（防退避后重起前台服务被系统后台限制拒绝）。
+            if (preCarDelayMs == null && softDelayMs == null) releaseForeground()
         } else if (!replugPending) {
             beginAttempt()
         }
         ensureGatePolling()
+        when {
+            softDelayMs != null -> {
+                wiredAudioRecoveryStreak++
+                schedulePreCarRetry(softDelayMs, resumePortForRetry = softResumePort)
+            }
+            preCarDelayMs != null -> {
+                preCarRetryCount++
+                schedulePreCarRetry(preCarDelayMs)
+            }
+        }
     }
 
     // ---------------------------------------------------------------- 拔线重插
+
+    /**
+     * 排一次有线退避重试（受管句柄，可在停止/重新插线时取消）。
+     * [resumePortForRetry] > 0 时用于音频死软恢复：写回 pendingControlPort 让下一次 beginAttempt 走 resumeOnNcm 免 carInfo 接管。
+     */
+    private fun schedulePreCarRetry(delayMs: Long, resumePortForRetry: Int = 0) {
+        cancelPreCarRetry()
+        val retry = Runnable {
+            preCarRetry = null
+            if (attempt != null || !connectionWanted || stoppedWhilePlugged) return@Runnable
+            if (resumePortForRetry > 0) {
+                settings.pendingControlPort = resumePortForRetry
+                Log.i(TAG, "有线音频软恢复重试（第 $wiredAudioRecoveryStreak 次）：复用控制端口 $resumePortForRetry 免 carInfo 原地重接")
+            } else {
+                Log.i(TAG, "有线建链早期（未发 carInfo）瞬时失败后第 $preCarRetryCount 次退避重试（延时 ${delayMs / 1000}s）")
+            }
+            beginAttempt()
+        }
+        preCarRetry = retry
+        handler.postDelayed(retry, delayMs)
+    }
+
+    /** 音频 SETUP 连续无应答：发起免拔线原地软恢复（入口快速判断防高频回调重复排队，细节交给策略纯函数）。 */
+    private fun onAudioChannelSuspect(current: Attempt, consecutive: Int) {
+        if (!WiredAudioRecoveryPolicy.shouldStartSoftRecovery(consecutive, current.tearingDown, current.finished, connectionWanted, stoppedWhilePlugged)) return
+        post {
+            if (attempt !== current || !WiredAudioRecoveryPolicy.shouldStartSoftRecovery(
+                    consecutive, current.tearingDown, current.finished, connectionWanted, stoppedWhilePlugged,
+                )
+            ) return@post
+            Log.w(TAG, "有线音频连续 $consecutive 次 SETUP 无应答：发起免拔线原地软恢复（保留 USB 网卡态，不发会话 TEARDOWN）")
+            current.softAudioRecovering = true
+            current.causes.onFailure("音频通道连续 SETUP 无应答（发起免拔线软恢复）")
+            teardown(current)
+        }
+    }
+
+    /** 每 1s 检查是否收到新的可播放音频包：收到了才证明音频已真正恢复并清零软恢复连击（不能用 VideoStarted 代替）。 */
+    private fun watchWiredAudioFlow(current: Attempt) {
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                if (attempt !== current || current.tearingDown || current.finished) return
+                val audioAt = current.audio.lastAudioPacketAtMillis
+                if (audioAt > 0L && audioAt != lastSeenWiredAudioAt) {
+                    lastSeenWiredAudioAt = audioAt
+                    if (wiredAudioRecoveryStreak != 0) {
+                        wiredAudioRecoveryStreak = 0
+                        Log.i(TAG, "有线收到新的可播放音频包：音频软恢复成功，重试计数清零")
+                    }
+                }
+                handler.postDelayed(this, 1_000L)
+            }
+        }, 1_000L)
+    }
+
+    private fun cancelPreCarRetry() {
+        preCarRetry?.let { handler.removeCallbacks(it) }
+        preCarRetry = null
+    }
 
     private fun gateOpen(): Boolean {
         val now = SystemClock.elapsedRealtime()
@@ -1107,24 +1243,12 @@ class ConnectionController(context: Context) {
 
         private const val FOREGROUND_FAILED = "前台服务启动失败"
 
-        /** HiCar 应用元数据：514 查询能力。实测 module 1 会回 514 应答（MEDIA=true），手机随后推 515。 */
-        private const val HICAR_TYPE_METADATA_ABILITY = 514
-        private val HICAR_METADATA_MODULES = longArrayOf(1L)
-
         /** HiCar 前后台切换（dataType 532）：回到投屏画面时请手机把 HiCar 切回前台。 */
         private const val HICAR_TYPE_PROJECT_ACTION = 532
         private val PROJECT_ACTION_FOREGROUND = "{\"ProjectAction\":{\"Background\":false}}".toByteArray(Charsets.UTF_8)
 
-        /** 514 查询的重试节奏（毫秒）：连上后立即发一次，手机没接就隔 2s、5s 再补。 */
-        /** 元数据能力请求最多发多少次（0/2/5s 三次，之后每 15s 一次，约 9 分钟）。 */
-        private const val HICAR_METADATA_MAX_ATTEMPTS = 40
-
         /** 消息元数据（隐私授权弹窗）的 dataType，车机回 MessageDataResp 时用同一个类型与 module。 */
         private const val HICAR_TYPE_MESSAGE_METADATA = 531
-
-        /** 514 请求正文：RequestCaller 为 8 位车型编号；isRequestAllAudio=true 请求播控中心全部音频元数据（HarmonyOS 5.0+）。 */
-        internal fun hicarMetadataRequest(modelId: String): ByteArray =
-            """{"RequestAAData":7,"RequestCaller":"$modelId","isRequestAllAudio":true}""".toByteArray(Charsets.UTF_8)
 
         /** 临时排查开关：把会话诊断事件也写成 Info 日志（这台 Flyme 关了 D 级日志）。查完改回 false。 */
         private const val LOG_SESSION_DIAGNOSTICS = false

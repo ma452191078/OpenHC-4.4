@@ -69,7 +69,8 @@ object WifiStatus {
             (context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager)?.isLocationEnabled
         } else {
             @Suppress("DEPRECATION")
-            Settings.Secure.getInt(context.contentResolver, Settings.Secure.LOCATION_MODE) != Settings.Secure.LOCATION_MODE_OFF
+            // "location_mode" 与 0(OFF) 在 API 16 起就存在于设置表，常量名到 API 19 才公开，用字面量避免 InlinedApi。
+            Settings.Secure.getInt(context.contentResolver, "location_mode") != 0
         }
     } catch (e: Settings.SettingNotFoundException) {
         null

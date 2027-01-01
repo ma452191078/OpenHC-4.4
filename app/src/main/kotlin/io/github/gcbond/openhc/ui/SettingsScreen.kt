@@ -39,7 +39,7 @@ internal class SettingsScreen(
 
     private val settings = AppSettings(context)
     private val host = ActivitySectionHost(context as Activity)
-    private val wirelessAvailable = Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2
+    private val wirelessAvailable: Boolean get() = true // minSdk 18 起均支持无线直连配置
 
     private var current = Nav.PICTURE
 

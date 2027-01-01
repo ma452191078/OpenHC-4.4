@@ -27,14 +27,15 @@ subprojects {
         dependencies { "testImplementation"(catalog.kotlin.test) }
     }
 
-    // 4.4 fork：协议核心要跑在安卓 4.4（API 19）的车机上：用安卓 API 19 签名检查主代码，
-    // 防止误用老安卓上没有的 JDK 接口（例如 java.util.Base64、java.time、HexFormat）。
+    // 最低支持统一为安卓 4.3（minSdk = API 18）：协议核心用安卓 API 18 签名检查主代码，
+    // 防止误用 4.3 上不存在的 JDK 接口（如 Boolean.hashCode(boolean)、Integer.hashCode(int)、StandardCharsets 等）。
+    // Android SDK 层接口由 platform/app 的 Lint NewApi 按同一 minSdk=18 强制检查。
     plugins.withId("ru.vyarus.animalsniffer") {
         extensions.configure<AnimalSnifferExtension> {
             sourceSets = listOf(the<SourceSetContainer>()["main"])
         }
         dependencies {
-            "signature"(variantOf(catalog.android.api19.signature) { artifactType("signature") })
+            "signature"(variantOf(catalog.android.api18.signature) { artifactType("signature") })
         }
     }
 

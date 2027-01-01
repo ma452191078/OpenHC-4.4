@@ -9,6 +9,7 @@ import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.net.Inet4Address
 
 /**
@@ -77,6 +78,7 @@ class WiredVpnService : VpnService() {
      * setBlocking 是 API 29 才有的（21-28 的框架里没有，原先在这里会 NoSuchMethodError）；
      * 29 以前 establish() 建出的描述符本来就是非阻塞的，所以 21-28 不调它，行为不变。
      */
+    @RequiresApi(Build.VERSION_CODES.LOLLIPOP) // 仅由 establishTun 在 SDK_INT >= 21 分支调用
     private fun configureModern(spec: TunSpec): Builder =
         Builder()
             .setSession(spec.sessionName)

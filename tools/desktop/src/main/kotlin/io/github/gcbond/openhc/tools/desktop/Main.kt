@@ -172,7 +172,7 @@ internal class DesktopApp(private val options: DesktopOptions, private val out: 
     }
 
     /** 会话事件，在协议线程上回调。 */
-    private fun onEvent(event: SessionEvent) {
+    internal fun onEvent(event: SessionEvent) {
         when (event) {
             is SessionEvent.ControlListening -> {
                 val filter = if (options.bindIp == ReceiverConfig.WILDCARD && options.localFilter) "，只接受连到 ${options.ip} 的连接" else ""
@@ -209,7 +209,12 @@ internal class DesktopApp(private val options: DesktopOptions, private val out: 
             is SessionEvent.MetadataCapability -> log("HiCar 元数据能力：${event.json}")
             is SessionEvent.MediaMetadata -> log("HiCar 音频元数据：${event.json}")
             is SessionEvent.NavigationMetadata -> log("HiCar 导航元数据：${event.json}")
+            // 桌面端没有仪表盘导航卡片，只记录焦点变化摘要（503 正文可能含导航应用包名，不落原始 JSON）。
+            is SessionEvent.NavigationFocus ->
+                log("HiCar 导航焦点（module=${event.module}，${if ("HICAR_STOP" in event.json) "导航结束" else "状态更新"}）")
             is SessionEvent.MessageMetadata -> log("HiCar 消息元数据：${event.json}")
+            // 桌面端不处理 518 回连策略与元数据独立通道看门狗，忽略这三类事件。
+            is SessionEvent.PeerDisconnectMarker, is SessionEvent.MetadataPortAnnounced, is SessionEvent.MetadataChannelState -> Unit
             is SessionEvent.Diagnostic -> log("诊断（${event.layer}）：${event.message}")
             is SessionEvent.Ended -> {
                 endReason = event.reason

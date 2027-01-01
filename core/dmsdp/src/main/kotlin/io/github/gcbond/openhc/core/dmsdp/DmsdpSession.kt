@@ -169,6 +169,7 @@ class DmsdpSession(
                 metadataState = MetadataState.OPEN
                 metadataRetryAt = null
                 metadataSocket.reset()
+                out.event(DmsdpEvent.MetadataChannelState(true, metadataPort ?: 0, "元数据 TCP 已连上手机服务端口 ${metadataPort ?: "?"}，等待 515/517 推送"))
                 out.event(DmsdpEvent.MetadataSocketNote("已连上手机元数据服务端口（${metadataPort ?: "?"}），等待 515/517 推送"))
             }
         }
@@ -202,9 +203,13 @@ class DmsdpSession(
                 val wasActive = metadataState != MetadataState.IDLE
                 metadataState = MetadataState.IDLE
                 metadataSocket.reset()
-                if (wasActive && metadataPort != null) {
-                    metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
-                    out.event(DmsdpEvent.MetadataSocketNote("元数据 Socket 未连上或已断开，3 秒后重试端口 ${metadataPort}"))
+                if (wasActive) {
+                    // 保留 metadataPort 供 3 秒后重试；只有 close() 才清空端口并彻底关掉。
+                    out.event(DmsdpEvent.MetadataChannelState(false, metadataPort ?: 0, "元数据 TCP 未连上或已断开，稍后重试"))
+                    if (metadataPort != null) {
+                        metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
+                        out.event(DmsdpEvent.MetadataSocketNote("元数据 Socket 未连上或已断开，3 秒后重试端口 ${metadataPort}"))
+                    }
                 }
             }
         }
@@ -359,12 +364,13 @@ class DmsdpSession(
         closed = true
         tcpKeepAlive = null
         udpKeepAlive = null
+        // 只要元数据通道还活跃或已通告过端口（含 CONNECTING 连不上、失败后等重试），都发 Close 并清空端口，防止重试残留。
+        val closeMetadata = metadataState != MetadataState.IDLE || metadataPort != null
+        metadataState = MetadataState.IDLE
+        metadataPort = null
         metadataRetryAt = null
-        if (metadataState != MetadataState.IDLE) {
-            metadataState = MetadataState.IDLE
-            metadataSocket.reset()
-            out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
-        }
+        metadataSocket.reset()
+        if (closeMetadata) out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
         return out.list
     }
 
@@ -574,14 +580,14 @@ class DmsdpSession(
             record.type == TYPE_AA_METADATA_ABILITY ->
                 out.event(DmsdpEvent.MetadataCapability(record.module, record.data))
             record.type == TYPE_AA_MEDIA_METADATA -> {
-                // 华为要求车机逐条确认，否则手机后续不再推送。
+                // 华为要求车机逐条确认，否则手机后续不再推送。ACK 照原协议回，只剥离交给上层解析的图片大数组。
                 sendRecord(record.module, TYPE_AA_MEDIA_METADATA, MEDIA_METADATA_ACK, out)
-                out.event(DmsdpEvent.MediaMetadata(record.module, record.data))
+                out.event(DmsdpEvent.MediaMetadata(record.module, sanitizeMetadataPayload(record.data)))
             }
             record.type == TYPE_AA_NAVIGATION_METADATA -> {
                 // 与 515 一样，逐条确认。
                 sendRecord(record.module, TYPE_AA_NAVIGATION_METADATA, NAVIGATION_METADATA_ACK, out)
-                out.event(DmsdpEvent.NavigationMetadata(record.module, record.data))
+                out.event(DmsdpEvent.NavigationMetadata(record.module, sanitizeMetadataPayload(record.data)))
             }
             // 导航焦点状态：HICAR_STOP 表示手机端导航结束，用于撤掉仪表盘导航卡片。
             record.type == TYPE_AA_NAV_FOCUS -> out.event(DmsdpEvent.NavigationFocus(record.module, record.data))
@@ -681,6 +687,8 @@ class DmsdpSession(
         }
         metadataRetryAt = null
         metadataPort = port
+        // 只在新端口通告（含换端口）时上报事件；3 秒重试走 startMetadataConnect 不重复触发看门狗的端口时刻。
+        out.event(DmsdpEvent.MetadataPortAnnounced(port))
         startMetadataConnect(port, out)
     }
 
@@ -707,6 +715,7 @@ class DmsdpSession(
             out.event(DmsdpEvent.MetadataSocketNote("元数据帧解析失败（${e.message}），关闭并在 3 秒后重连"))
             metadataState = MetadataState.IDLE
             metadataSocket.reset()
+            out.event(DmsdpEvent.MetadataChannelState(false, metadataPort ?: 0, "元数据帧解析失败"))
             out.add(DmsdpAction.Close(DmsdpChannel.METADATA))
             metadataRetryAt = nowMillis + METADATA_RETRY_DELAY_MS
             return
@@ -724,11 +733,11 @@ class DmsdpSession(
             when (frame.type) {
                 TYPE_AA_MEDIA_METADATA -> {
                     out.send(DmsdpChannel.METADATA, metadataSocket.encode(frame.type, MEDIA_METADATA_ACK))
-                    out.event(DmsdpEvent.MediaMetadata(MODULE_MANAGEMENT, frame.body))
+                    out.event(DmsdpEvent.MediaMetadata(MODULE_MANAGEMENT, sanitizeMetadataPayload(frame.body)))
                 }
                 TYPE_AA_NAVIGATION_METADATA -> {
                     out.send(DmsdpChannel.METADATA, metadataSocket.encode(frame.type, NAVIGATION_METADATA_ACK))
-                    out.event(DmsdpEvent.NavigationMetadata(MODULE_MANAGEMENT, frame.body))
+                    out.event(DmsdpEvent.NavigationMetadata(MODULE_MANAGEMENT, sanitizeMetadataPayload(frame.body)))
                 }
                 TYPE_AA_METADATA_ABILITY -> out.event(DmsdpEvent.MetadataCapability(MODULE_MANAGEMENT, frame.body))
                 TYPE_AA_NAV_FOCUS -> out.event(DmsdpEvent.NavigationFocus(MODULE_MANAGEMENT, frame.body))
@@ -739,6 +748,31 @@ class DmsdpSession(
     }
 
     // ---------------- 工具 ----------------
+
+    /**
+     * 515/517 图片大数组预剥离：只对 >1KB 且字节里含 `"AppIcon"` / `"NavTurnImage"` 的候选正文解码替换，
+     * 其余原样返回原数组（零额外分配）；未发生替换也返回原数组。ACK 与线上字节完全不动。
+     */
+    private fun sanitizeMetadataPayload(data: ByteArray): ByteArray {
+        if (data.size <= METADATA_SANITIZE_MIN_BYTES) return data
+        if (!containsAscii(data, APP_ICON_TOKEN) && !containsAscii(data, NAV_TURN_IMAGE_TOKEN)) return data
+        val text = String(data, Charsets.UTF_8)
+        if (!text.contains(APP_ICON_TOKEN) && !text.contains(NAV_TURN_IMAGE_TOKEN)) return data
+        val stripped = MetadataJsonSanitizer.stripLargeImageArrays(text)
+        if (stripped === text || stripped == text) return data
+        return stripped.toByteArray(Charsets.UTF_8)
+    }
+
+    private fun containsAscii(data: ByteArray, token: String): Boolean {
+        val n = token.length
+        if (n == 0 || data.size < n) return false
+        for (i in 0..data.size - n) {
+            var j = 0
+            while (j < n && (data[i + j].toInt() and 0xFF).toChar() == token[j]) j++
+            if (j == n) return true
+        }
+        return false
+    }
 
     private fun requireFiles(): IncomingFileTransfer = files ?: throw IllegalStateException("没有启用文件分享")
 
@@ -816,6 +850,11 @@ class DmsdpSession(
         const val MODULE_MANAGEMENT = 1L
         const val TYPE_MANAGEMENT = 17
         const val METADATA_RETRY_DELAY_MS = 3_000L
+
+        /** 515/517 剥离阈值以下的正文不处理；图片 token 预检用。 */
+        const val METADATA_SANITIZE_MIN_BYTES = 1_024
+        const val APP_ICON_TOKEN = "\"AppIcon\""
+        const val NAV_TURN_IMAGE_TOKEN = "\"NavTurnImage\""
 
         /** 华为 HiCar 应用元数据：514 查询能力、515 手机推送曲目信息/进度、517 导航元数据（车机必须逐条回确认）。 */
         const val TYPE_AA_METADATA_ABILITY = 514

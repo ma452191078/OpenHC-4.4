@@ -30,8 +30,6 @@ import io.github.gcbond.openhc.connection.EndCause
 import io.github.gcbond.openhc.connection.Notice
 import io.github.gcbond.openhc.connection.Phase
 import io.github.gcbond.openhc.connection.Step
-import io.github.gcbond.openhc.core.auth.AuthFailure
-import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.platform.bluetooth.BluetoothStatus
 import io.github.gcbond.openhc.settings.AppSettings
 import io.github.gcbond.openhc.settings.WirelessPreferences
@@ -40,7 +38,6 @@ import io.github.gcbond.openhc.settings.WiredNetworkPreferences
 import io.github.gcbond.openhc.wireless.WirelessEndCause
 import io.github.gcbond.openhc.wireless.WirelessNotice
 import io.github.gcbond.openhc.wireless.WirelessPhase
-import io.github.gcbond.openhc.wireless.WirelessStep
 import io.github.gcbond.openhc.wireless.WirelessUiState
 
 /**
@@ -705,7 +702,14 @@ internal class HomeScreen(
             StateTone.INFO,
             iconAsset = "icons/connection_wired.svg",
         )
-        setNote(parts, "")
+        setNote(
+            parts,
+            if (wirelessPreferences.wiredOnly && lastWiredState?.phase == Phase.WAITING_FOR_PHONE) {
+                context.getString(R.string.wired_only_wait_hint)
+            } else {
+                ""
+            },
+        )
     }
 
     /** 有线实际连接过程：加载图标与主文本居中，手机操作提示继续保留。 */
@@ -738,6 +742,15 @@ internal class HomeScreen(
                 if (state.phase == Phase.PROJECTING) {
                     add(button(R.string.action_show_projection) { onShowProjection() })
                 }
+                // 「只用数据线连接」在等插线且车里没插 USB 手机时：给一个一键切回无线的出口（不自动抢占，只给按钮）。
+                if (state.phase == Phase.WAITING_FOR_PHONE && wirelessPreferences.wiredOnly && wiredEnabled) {
+                    add(
+                        button(R.string.action_switch_to_wireless, primary = false) {
+                            selectMode(wired = false)
+                            actions.onWirelessStart()
+                        },
+                    )
+                }
                 if (state.phase == Phase.REPLUG_REQUIRED) {
                     add(button(R.string.action_retry_now, primary = false) { actions.onRetryNow() })
                 }
@@ -747,7 +760,11 @@ internal class HomeScreen(
                 }
             }
             else -> when (state.notice) {
-                null -> emptyList()
+                null -> if (wirelessPreferences.wiredOnly && wiredEnabled) {
+                    listOf(button(R.string.action_switch_to_wireless) { selectMode(wired = false); actions.onWirelessStart() })
+                } else {
+                    emptyList()
+                }
                 Notice.VpnConsentRequired -> {
                     // 「总是 TUN」档下授权是必须的，按钮上就不再写「可选」。
                     val tunOnly = WiredNetworkPreferences(context).mode == WiredNetworkMode.TUN
@@ -1224,11 +1241,16 @@ internal class HomeScreen(
                 is WirelessNotice.TrustStoreCorrupt -> listOf(
                     button(R.string.action_reset_trust) { actions.onResetTrustStore() },
                 )
-                else -> listOf(
-                    button(R.string.wireless_action_start, enabled = startEnabled) {
-                        actions.onWirelessStart()
-                    },
-                )
+                else -> {
+                    val pairingTimeout = (state.notice as? WirelessNotice.Ended)
+                        ?.let { UiGuidancePolicy.isPairingTimeout(wirelessEndCauseText(context, it.cause)) } == true
+                    listOf(
+                        button(
+                            if (pairingTimeout) R.string.wireless_action_keep_waiting else R.string.wireless_action_start,
+                            enabled = startEnabled,
+                        ) { actions.onWirelessStart() },
+                    )
+                }
             }
         }
     }
@@ -1280,114 +1302,6 @@ internal class HomeScreen(
         // 让高 DPI 车机（dp 空间小）也不至于把二维码挤成很小一块；面板本身可滚动兜底。
         return (panelH - 180f).coerceAtLeast(210f)
     }
-}
-
-// ---------- 5.0 无线恢复：无线状态 → 中文文案 ----------
-// WirelessService.kt 里那份 phase→通知文案映射只服务通知栏；界面这里放一份对应的。
-// 优先复用 strings_wireless.xml 里现成的上游文案，个别资源里没有的用字面量补。
-
-/** 无线大状态一行字。 */
-internal fun wirelessPhaseText(context: Context, phase: WirelessPhase): String = when (phase) {
-    WirelessPhase.IDLE -> context.getString(R.string.wireless_phase_idle)
-    WirelessPhase.PREPARING -> context.getString(R.string.wireless_phase_preparing)
-    WirelessPhase.WAITING_FOR_SCAN -> context.getString(R.string.wireless_phase_scan)
-    WirelessPhase.CONNECTING -> context.getString(R.string.wireless_phase_connecting)
-    WirelessPhase.PROJECTING -> context.getString(R.string.wireless_phase_projecting)
-    WirelessPhase.STOPPING -> context.getString(R.string.wireless_phase_stopping)
-}
-
-/** 面板状态胶囊里的状态词；自动回连的等待用专门的「等已配对的手机回连」。 */
-private fun wirelessPhaseTitle(context: Context, state: WirelessUiState): String = when {
-    state.autoReconnect && (state.phase == WirelessPhase.PREPARING || state.phase == WirelessPhase.WAITING_FOR_SCAN) ->
-        context.getString(R.string.wireless_phase_auto)
-    else -> wirelessPhaseText(context, state.phase)
-}
-
-/** 状态大字用的小字说明。 */
-internal fun wirelessHintText(context: Context, state: WirelessUiState): String = when (state.phase) {
-    WirelessPhase.IDLE -> context.getString(R.string.wireless_hint_idle)
-    WirelessPhase.PREPARING -> context.getString(R.string.wireless_hint_preparing)
-    WirelessPhase.WAITING_FOR_SCAN -> context.getString(R.string.wireless_hint_scan)
-    WirelessPhase.CONNECTING -> when (state.step) {
-        WirelessStep.BLUETOOTH_HANDSHAKE -> context.getString(R.string.wireless_hint_bt_handshake)
-        WirelessStep.WAITING_AUTH -> context.getString(R.string.wireless_hint_waiting_auth)
-        WirelessStep.CONFIRM_ON_PHONE -> context.getString(R.string.wireless_hint_confirm_on_phone)
-        WirelessStep.AUTH_PAIRING -> context.getString(R.string.wireless_hint_auth_pairing)
-        WirelessStep.AUTH_TRUSTED -> context.getString(R.string.wireless_hint_auth_trusted)
-        // 开热点和 WiFi 直连两种方式的说法不同，按这次的方式选（strings_wireless_network.xml）。
-        WirelessStep.NEGOTIATING_WIFI ->
-            context.getString(
-                if (state.direct) R.string.wireless_hint_negotiating_direct else R.string.wireless_hint_negotiating_hotspot,
-            )
-        WirelessStep.SENDING_NETWORK ->
-            context.getString(
-                if (state.direct) R.string.wireless_hint_sending_direct else R.string.wireless_hint_sending_hotspot,
-            )
-        WirelessStep.WAITING_PHONE_JOIN ->
-            context.getString(
-                if (state.direct) R.string.wireless_hint_waiting_join_direct else R.string.wireless_hint_waiting_join_hotspot,
-            )
-        WirelessStep.WIFI_HANDSHAKE -> context.getString(R.string.wireless_hint_wifi_handshake)
-        WirelessStep.DEVICE_SESSION -> context.getString(R.string.wireless_hint_device_session)
-        WirelessStep.WAITING_PROJECTION -> context.getString(R.string.wireless_hint_waiting_projection)
-        WirelessStep.NEGOTIATING_PROJECTION -> context.getString(R.string.wireless_hint_negotiating_projection)
-        // step 还没定下来时的兜底。
-        null -> "正在连接手机…"
-    }
-    // 投屏中：WiFi 段与有线完全相同，直接复用有线的「分辨率 · 帧率」文案。
-    WirelessPhase.PROJECTING -> phaseHint(context, state.projection)
-    WirelessPhase.STOPPING -> context.getString(R.string.wireless_hint_stopping)
-}
-
-/** 无线要用户处理的问题 / 上次结束的原因。 */
-internal fun wirelessNoticeText(context: Context, notice: WirelessNotice): String = when (notice) {
-    WirelessNotice.IdentityMissing -> context.getString(R.string.notice_identity_missing)
-    is WirelessNotice.IdentityInvalid -> context.getString(R.string.notice_identity_invalid, notice.reason)
-    WirelessNotice.BluetoothAddressMissing -> context.getString(R.string.wireless_notice_bt_address)
-    WirelessNotice.BluetoothUnsupported -> context.getString(R.string.wireless_notice_bt_unsupported)
-    WirelessNotice.BluetoothOff -> context.getString(R.string.wireless_notice_bt_off)
-    WirelessNotice.HotspotUnsupported -> context.getString(R.string.wireless_notice_hotspot_unsupported)
-    is WirelessNotice.PermissionsDenied -> when {
-        // 21 上危险权限安装时已授予，正常不会走到这；空列表就不显示。
-        notice.missing.isEmpty() -> ""
-        notice.permanently -> context.getString(R.string.wireless_notice_permissions_permanent)
-        notice.approximateOnly -> context.getString(R.string.wireless_notice_precise_location)
-        else -> context.getString(
-            R.string.wireless_notice_permissions,
-            notice.missing.joinToString(context.getString(R.string.wireless_perm_list_separator)) { permission ->
-                wirelessPermissionName(context, permission)
-            },
-        )
-    }
-    WirelessNotice.WiredActive -> context.getString(R.string.wireless_notice_wired_active)
-    // 设置里开着「只用数据线连接」：面板自身会显示「已关闭」，这行只是兜底。
-    WirelessNotice.WiredOnly -> "无线已关闭。要用无线，请在「设置」里关掉「只用数据线连接」。"
-    is WirelessNotice.TrustStoreCorrupt -> context.getString(R.string.notice_trust_corrupt, notice.reason)
-    is WirelessNotice.TrustStoreUnavailable -> context.getString(R.string.notice_trust_unavailable, notice.reason)
-    is WirelessNotice.StartFailed -> context.getString(R.string.notice_start_failed, notice.reason)
-    is WirelessNotice.Ended ->
-        context.getString(R.string.wireless_notice_ended, wirelessEndCauseText(context, notice.cause))
-}
-
-/** 无线结束原因一句话。认证失败按原因给车主能照做的说法；其余类型自带的 toString 已是中文（不含密钥和设备标识），直接用。 */
-private fun wirelessEndCauseText(context: Context, cause: WirelessEndCause): String = when (cause) {
-    WirelessEndCause.UserStop -> context.getString(R.string.end_user_stop)
-    is WirelessEndCause.Session -> when (val reason = cause.reason) {
-        is WirelessEndReason.AuthFailed -> when (reason.failure) {
-            AuthFailure.NotTrusted -> context.getString(R.string.wireless_end_not_trusted)
-            is AuthFailure.ConnectionClosed -> context.getString(R.string.wireless_end_auth_closed)
-            else -> context.getString(R.string.wireless_end_auth_failed, reason.failure.toString())
-        }
-        else -> reason.toString()
-    }
-    is WirelessEndCause.Failure -> cause.message
-}
-
-/** 运行时权限 → 界面上的名字。21 上安装时已全授予,这行只在新系统上有意义。 */
-private fun wirelessPermissionName(context: Context, permission: String): String = when (permission) {
-    "android.permission.BLUETOOTH_CONNECT" -> context.getString(R.string.wireless_perm_bluetooth)
-    "android.permission.NEARBY_WIFI_DEVICES" -> context.getString(R.string.wireless_perm_nearby_wifi)
-    else -> context.getString(R.string.wireless_perm_location)
 }
 
 /** 页面左右留白：屏幕够宽用 PAGE_SIDE，否则用 PAGE_SIDE_NARROW。 */
