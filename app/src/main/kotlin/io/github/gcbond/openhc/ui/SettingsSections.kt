@@ -76,7 +76,7 @@ internal const val REQ_BOOT_NOTIFICATIONS = 5
 internal const val REQ_SETTINGS_PAGE = 6
 
 /**
- * 「画面」一组：帧率、清晰度、全屏显示，加上「按屏幕刷新节拍上屏」（原 Compose 版没有这行，
+ * 「画面」一组：帧率、界面大小、清晰度、全屏显示，加上「按屏幕刷新节拍上屏」（原 Compose 版没有这行，
  * 字符串一直留着，4.4 fork 把它补上）。改动在下次连接时生效。
  */
 internal class PictureGroup(
@@ -115,6 +115,24 @@ internal class PictureGroup(
                 if (settings.fps == 60) {
                     Toast.makeText(context, R.string.settings_fps_60_warning, Toast.LENGTH_LONG).show()
                 }
+                rebuild()
+            },
+        )
+
+        // 界面大小：声明给手机的 DPI 按百分比缩小，只影响手机端排版密度，不改画布和码率。
+        val uiScaleValues = DisplayPlan.UI_SCALE_CHOICES
+        group.addRowView(
+            choiceRow(
+                context,
+                context.getString(R.string.settings_ui_scale),
+                uiScaleValues.map { value ->
+                    if (value == DisplayPlan.DEFAULT_UI_SCALE) context.getString(R.string.settings_ui_scale_default)
+                    else "$value%"
+                },
+                uiScaleValues.indexOf(settings.uiScalePercent),
+                context.getString(R.string.settings_ui_scale_hint),
+            ) { index ->
+                settings.uiScalePercent = uiScaleValues[index]
                 rebuild()
             },
         )
@@ -195,10 +213,13 @@ internal fun mediaKeyGroup(context: Context): SettingsGroup =
     }
 
 /**
- * 「连接方式」一组：启用有线连接（默认关），开着时再给「插线时不再弹 USB 授权框」（经 ReplugGate 自动放行）。
+ * 「连接方式」一段：内分「有线连接」和「无线连接」两组。
+ * 有线组：启用有线连接、只用数据线连接（开着有线才显示）、插线时不再弹 USB 授权框、有线网络模式；
+ * 无线组：无线方式单选（车机热点 / 5 GHz 直连）、自动连接手机、车机蓝牙地址。改动在下次连接时生效。
  */
-internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(context) {
+internal class ConnectionSection(private val context: Context) : LinearLayout(context) {
     private val settings = AppSettings(context)
+    private val wirelessPrefs = WirelessPreferences(context)
 
     init {
         orientation = VERTICAL
@@ -207,8 +228,18 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
 
     fun rebuild() {
         removeAllViews()
+        addView(wiredGroup())
+        addView(
+            wirelessGroup(),
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(14f)
+            },
+        )
+    }
+
+    private fun wiredGroup(): View {
         val wiredEnabled = settings.wiredEnabled
-        val group = SettingsGroup(context, context.getString(R.string.settings_group_connection))
+        val group = SettingsGroup(context, context.getString(R.string.settings_group_wired))
         group.addRowView(
             switchRow(
                 context,
@@ -218,12 +249,23 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
             ) { enabled ->
                 settings.wiredEnabled = enabled
                 // 关掉有线时把「只用数据线连接」一起复位：否则无线会一直停在关闭状态。
-                if (!enabled) WirelessPreferences(context).wiredOnly = false
+                if (!enabled) wirelessPrefs.wiredOnly = false
                 rebuild()
             },
         )
-        // 有线关着时「插线时不再弹窗」没有意义，不显示。
+        // 有线关着时「只用数据线连接」「插线时不再弹窗」没有意义，不显示。
         if (wiredEnabled) {
+            group.addRowView(
+                switchRow(
+                    context,
+                    context.getString(R.string.settings_wireless_wired_only),
+                    wirelessPrefs.wiredOnly,
+                    context.getString(R.string.settings_wireless_wired_only_hint),
+                ) {
+                    wirelessPrefs.wiredOnly = it
+                    rebuild()
+                },
+            )
             val enabled = UsbAutoConnect.isEnabled(context)
             group.addRowView(
                 switchRow(
@@ -237,10 +279,94 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
                     rebuild()
                 },
             )
-            // 有线连接方式：自动 / 总是 TUN / 总是用户态协议栈（默认自动，保持老行为）。
             group.addRowView(wiredModeRow())
         }
-        addView(group)
+        return group
+    }
+
+    private fun wirelessGroup(): View {
+        val group = SettingsGroup(context, context.getString(R.string.settings_group_wireless))
+
+        // 无线方式：车机热点（默认）/ 5 GHz 直连（试验）。改动在下次无线连接生效。
+        val directSupported = WirelessPreferences.wifiDirectSupported
+        group.row {
+            addView(rowHeader(context, context.getString(R.string.settings_wireless_mode), context.getString(R.string.settings_wireless_mode_hint)))
+            addView(modeStrip(directSupported))
+            addView(
+                rowNote(
+                    context,
+                    if (directSupported) {
+                        context.getString(R.string.settings_wireless_mode_direct_note)
+                    } else {
+                        "「5 GHz 直连」需安卓 10 及以上，这台不支持，只能用「车机开热点」。"
+                    },
+                ),
+            )
+        }
+
+        // 自动连接手机（默认开）。
+        group.addRowView(
+            switchRow(
+                context,
+                context.getString(R.string.settings_wireless_connect_on_bt),
+                wirelessPrefs.connectOnBluetooth,
+                context.getString(R.string.settings_wireless_connect_on_bt_hint),
+            ) {
+                wirelessPrefs.connectOnBluetooth = it
+                rebuild()
+            },
+        )
+
+        // 车机蓝牙地址（手填）：系统读不到真实地址时（部分 4.4 ROM、模拟器）用它；系统读得到就忽略它。
+        group.row {
+            addView(
+                rowHeader(
+                    context,
+                    "车机蓝牙地址",
+                    "系统读不到蓝牙地址时才用。格式如 F4:26:79:DE:97:97。",
+                ),
+            )
+            val input = EditText(context).apply {
+                setSingleLine(true)
+                setText(settings.manualBluetoothAddress ?: "")
+                hint = "AA:BB:CC:DD:EE:FF"
+                setTextColor(Palette.Text)
+                setHintTextColor(Palette.Muted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = android.graphics.Typeface.MONOSPACE
+                background = solidRound(Palette.Inset, context.dp(8f).toFloat(), context.dp(1f).toFloat(), Palette.LineStrong)
+                val pad = context.dp(10f)
+                setPadding(pad, pad, pad, pad)
+            }
+            val inputRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+            }
+            inputRow.addView(
+                input,
+                LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            inputRow.addView(
+                actionButton(context, "保存", ActionKind.PRIMARY) {
+                    val raw = input.text.toString().trim()
+                    val normalized = if (raw.isEmpty()) null else BluetoothAddressPolicy.normalize(raw)
+                    if (raw.isNotEmpty() && normalized == null) {
+                        Toast.makeText(context, "地址格式不对，应形如 F4:26:79:DE:97:97", Toast.LENGTH_SHORT).show()
+                        return@actionButton
+                    }
+                    settings.manualBluetoothAddress = normalized
+                    Toast.makeText(context, if (normalized == null) "已清除手填地址" else "已保存", Toast.LENGTH_SHORT).show()
+                },
+                LinearLayout.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    marginStart = context.dp(8f)
+                },
+            )
+            addView(inputRow)
+        }
+        return group
     }
 
     /**
@@ -251,7 +377,6 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
         val prefs = WiredNetworkPreferences(context)
         val modes = WiredNetworkMode.entries
         val vpnGranted = VpnConsent.isGranted(context)
-        // 「自动」时把这次会走哪条路直接写出来，车主不用去猜自己的授权状态。
         val description = context.getString(R.string.settings_wired_mode_hint) + "。" + context.getString(
             R.string.settings_wired_mode_note_auto,
             context.getString(
@@ -276,128 +401,6 @@ internal class UsbAutoConnectGroup(private val context: Context) : LinearLayout(
             prefs.mode = modes[index]
             rebuild()
         }
-    }
-}
-
-/**
- * 「无线」一组（5.0 无线恢复）：「只用数据线连接」开关，加无线方式单选（车机热点 / 5 GHz 直连）。
- * 直连要安卓 10（API 29）起才支持：低版本上那一格压暗不可点，下面说明原因；
- * 4.4（SDK<21）上无线整体不可用，整组不挂进设置页（SettingsScreen 里判断）。
- * 组标题没有现成资源（strings 里各段的标题都有，唯独无线没有），用中文字面量。
- */
-internal class WirelessSection(private val context: Context) : LinearLayout(context) {
-    private val preferences = WirelessPreferences(context)
-
-    init {
-        orientation = VERTICAL
-        rebuild()
-    }
-
-    fun rebuild() {
-        removeAllViews()
-        val group = SettingsGroup(context, "无线")
-
-        // 只用数据线连接：启用有线时才显示，免得把无线整个关掉。
-        if (AppSettings(context).wiredEnabled) {
-            group.addRowView(
-                switchRow(
-                    context,
-                    context.getString(R.string.settings_wireless_wired_only),
-                    preferences.wiredOnly,
-                    context.getString(R.string.settings_wireless_wired_only_hint),
-                ) {
-                    preferences.wiredOnly = it
-                    rebuild()
-                },
-            )
-        }
-
-        // 无线方式：车机热点（默认）/ 5 GHz 直连（试验）。改动在下次无线连接生效。
-        val directSupported = WirelessPreferences.wifiDirectSupported
-        group.row {
-            addView(rowHeader(context, context.getString(R.string.settings_wireless_mode), context.getString(R.string.settings_wireless_mode_hint)))
-            addView(modeStrip(directSupported))
-            addView(
-                rowNote(
-                    context,
-                    if (directSupported) {
-                        context.getString(R.string.settings_wireless_mode_direct_note)
-                    } else {
-                        // 直连不支持的说明没有现成资源。
-                        "「5 GHz 直连」需安卓 10 及以上，这台不支持，只能用「车机开热点」。"
-                    },
-                ),
-            )
-        }
-
-        // 自动连接手机（默认开）：上游把这行放在「开机自动打开」段下面，这里并入无线组；
-        // 没有它这个默认开的开关就关不掉。改动的生效时机同上游——下一次无线连接的启停。
-        group.addRowView(
-            switchRow(
-                context,
-                context.getString(R.string.settings_wireless_connect_on_bt),
-                preferences.connectOnBluetooth,
-                context.getString(R.string.settings_wireless_connect_on_bt_hint),
-            ) {
-                preferences.connectOnBluetooth = it
-                rebuild()
-            },
-        )
-
-        // 车机蓝牙地址（手填）：系统读不到真实地址时（部分 4.4 ROM、模拟器）用它；系统读得到就忽略它。
-        // 无线的二维码、握手、认证都由它推出，必须是真实地址。
-        group.row {
-            addView(
-                rowHeader(
-                    context,
-                    "车机蓝牙地址",
-                    "系统读不到蓝牙地址时才用。格式如 F4:26:79:DE:97:97。",
-                ),
-            )
-            val input = EditText(context).apply {
-                setSingleLine(true)
-                setText(AppSettings(context).manualBluetoothAddress ?: "")
-                hint = "AA:BB:CC:DD:EE:FF"
-                setTextColor(Palette.Text)
-                setHintTextColor(Palette.Muted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                // 等宽字体 + inset 底 + lineStrong 边（原型 text-input）。
-                typeface = android.graphics.Typeface.MONOSPACE
-                background = solidRound(Palette.Inset, context.dp(8f).toFloat(), context.dp(1f).toFloat(), Palette.LineStrong)
-                val pad = context.dp(10f)
-                setPadding(pad, pad, pad, pad)
-            }
-            // 输入框和「保存」并排：输入框吃满剩余宽度，保存按钮贴在右侧。
-            val inputRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-            }
-            inputRow.addView(
-                input,
-                LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-            )
-            inputRow.addView(
-                actionButton(context, "保存", ActionKind.PRIMARY) {
-                    val raw = input.text.toString().trim()
-                    val normalized = if (raw.isEmpty()) null else BluetoothAddressPolicy.normalize(raw)
-                    if (raw.isNotEmpty() && normalized == null) {
-                        Toast.makeText(context, "地址格式不对，应形如 F4:26:79:DE:97:97", Toast.LENGTH_SHORT).show()
-                        return@actionButton
-                    }
-                    AppSettings(context).manualBluetoothAddress = normalized
-                    Toast.makeText(context, if (normalized == null) "已清除手填地址" else "已保存", Toast.LENGTH_SHORT).show()
-                },
-                LinearLayout.LayoutParams(
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    marginStart = context.dp(8f)
-                },
-            )
-            addView(inputRow)
-        }
-
-        addView(group)
     }
 
     /**
@@ -434,19 +437,19 @@ internal class WirelessSection(private val context: Context) : LinearLayout(cont
                 },
             )
         }
-        segment(context.getString(R.string.settings_wireless_mode_hotspot), selected = !preferences.wifiDirect, enabled = true) {
-            if (preferences.wifiDirect) {
-                preferences.wifiDirect = false
+        segment(context.getString(R.string.settings_wireless_mode_hotspot), selected = !wirelessPrefs.wifiDirect, enabled = true) {
+            if (wirelessPrefs.wifiDirect) {
+                wirelessPrefs.wifiDirect = false
                 rebuild()
             }
         }
         segment(
             context.getString(R.string.settings_wireless_mode_direct),
-            selected = preferences.wifiDirect,
+            selected = wirelessPrefs.wifiDirect,
             enabled = directSupported,
         ) {
-            if (!preferences.wifiDirect) {
-                preferences.wifiDirect = true
+            if (!wirelessPrefs.wifiDirect) {
+                wirelessPrefs.wifiDirect = true
                 rebuild()
             }
         }

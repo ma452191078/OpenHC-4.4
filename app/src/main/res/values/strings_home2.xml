@@ -3,7 +3,7 @@
     <!-- 首页重做（新设计图）新增文案；旧 strings_wireless*.xml 里行为绑定的文案继续复用 -->
 
     <!-- 顶栏 -->
-    <string name="home2_subtitle">HiCar 连接助手</string>
+    <string name="home2_subtitle">v%1$s</string>
 
     <!-- 左栏：模式选择 + 连接偏好 -->
     <string name="home2_mode_wireless">无线连接</string>

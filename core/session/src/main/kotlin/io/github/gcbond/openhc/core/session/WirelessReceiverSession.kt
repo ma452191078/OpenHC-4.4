@@ -1,5 +1,6 @@
 package io.github.gcbond.openhc.core.session
 
+import io.github.gcbond.openhc.core.auth.AuthFailure
 import io.github.gcbond.openhc.core.auth.AuthMode
 import io.github.gcbond.openhc.core.auth.HiCarAuthAction
 import io.github.gcbond.openhc.core.auth.PinCodes
@@ -171,6 +172,9 @@ class WirelessReceiverSession internal constructor(
 
     /** 配对就绪（控制监听已开、二维码已显示）之后等手机连上的截止时间；手机连上或会话结束后清掉。 */
     private var pairingDeadline: Long? = null
+
+    /** 最近一段窗口内扫码软重置发生的时刻（单调时钟毫秒），用于限制手机后台回连风暴导致的频繁重开监听。 */
+    private val softResetTimes = ArrayList<Long>()
 
     private var authAcceptDeadline: Long? = null
     private var authDeadline: Long? = null
@@ -349,6 +353,10 @@ class WirelessReceiverSession internal constructor(
                         WirelessEndReason.ReconnectFailed(if (awaitingPhone) "手机上没确认（关了连接）" else "手机关了蓝牙控制通道"),
                         nowMillis, out,
                     )
+                    reconnect == null && !authSucceeded -> {
+                        val detail = "WiFi 数据通道接上之前手机关闭了蓝牙控制通道"
+                        softResetToPairing(nowMillis, out, detail, WirelessEndReason.Failed(WirelessStep.BLUETOOTH, detail))
+                    }
                     else -> finish(WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "WiFi 数据通道接上之前手机关闭了蓝牙控制通道"), nowMillis, out)
                 }
             }
@@ -392,6 +400,10 @@ class WirelessReceiverSession internal constructor(
                 } else {
                     finish(WirelessEndReason.ReconnectFailed("$what：$message"), nowMillis, out)
                 }
+            }
+            ep === control && reconnect == null && !authSucceeded && !phoneOnWifi -> {
+                val fallback = WirelessEndReason.Failed(WirelessStep.BLUETOOTH, "${ep.channel.label}出错：$message")
+                softResetToPairing(nowMillis, out, "${ep.channel.label}认证前出错：$message", fallback)
             }
             ep === network -> {
                 val what = if (ep.state == State.OPENING) "建网失败" else "网络出错"
@@ -738,7 +750,15 @@ class WirelessReceiverSession internal constructor(
                     // 没通过认证的连接都不该付这个代价；手机约 1 秒后才发协商请求，到时还没开好就等开好再回。
                     if (network == null) startNetwork(nowMillis, out)
                 }
-                is HiCarAuthAction.Failed -> finish(WirelessEndReason.AuthFailed(a.failure), nowMillis, out)
+                is HiCarAuthAction.Failed -> {
+                    val endReason = WirelessEndReason.AuthFailed(a.failure)
+                    if (a.failure is AuthFailure.NotTrusted && reconnect == null && !authSucceeded && !phoneOnWifi) {
+                        softResetToPairing(nowMillis, out, "认证失败（NotTrusted，手机免密回连但本机无信任记录）", endReason)
+                    } else {
+                        finish(endReason, nowMillis, out)
+                    }
+                    return
+                }
                 is HiCarAuthAction.Note -> diag(SessionLayer.AUTH, a.text, out)
             }
         }
@@ -751,6 +771,9 @@ class WirelessReceiverSession internal constructor(
      * 报给手机的是平台交回的热点频率（读不到真实信道的平台交回推测值），热点还没开好就等开好再回。
      */
     private fun onDataChannelRequest(request: BluetoothOutput.DataChannelRequest, nowMillis: Long, out: Out) {
+        if (request.capability.unparsedFrom != null && negotiatedFrequency == 0) {
+            diag(SessionLayer.SESSION, "手机报的 WiFi 能力没有全解开，只用解开的部分：${request.capability}", out)
+        }
         when {
             !authSucceeded -> refuse(request, DataChannelRefusal.BUSY, "认证完成之前收到数据通道协商请求", nowMillis, out)
             request.dataChannel != NearbySession.CHANNEL_WIFI ->
@@ -919,6 +942,50 @@ class WirelessReceiverSession internal constructor(
 
     // ---------------- 结束 ----------------
 
+    /**
+     * 扫码配对阶段（非主动回连、未认证成功、WiFi 未接上）遇到可恢复中断时的软重置：
+     * 不置 [ended]、不发 [WirelessEvent.Ended]，也不碰热点（此阶段热点尚未开启）；关掉本轮认证/控制连接与监听，
+     * 清空本轮临时状态后立刻重新监听蓝牙控制通道。平台执行器串行执行动作，旧 socket 关闭先于新监听执行。
+     * 新的 [onListening] 会重设配对窗口计时并重发同一个 [pinCode] 的 [WirelessEvent.PairingReady]，界面回到二维码页。
+     * 为防止手机后台自动回连风暴无限重开监听，[SOFT_RESET_WINDOW_MILLIS] 内最多软重置 [SOFT_RESET_MAX_PER_WINDOW] 次，
+     * 超限回退到原来的 [finish]（按 [fallbackReason] 结束）。
+     */
+    private fun softResetToPairing(nowMillis: Long, out: Out, reason: String, fallbackReason: WirelessEndReason) {
+        val windowStart = nowMillis - SOFT_RESET_WINDOW_MILLIS
+        softResetTimes.removeAll { it <= windowStart }
+        if (softResetTimes.size >= SOFT_RESET_MAX_PER_WINDOW) {
+            diag(SessionLayer.SESSION, "扫码软重置达到限频上限（${SOFT_RESET_WINDOW_MILLIS / 1000} 秒内 $SOFT_RESET_MAX_PER_WINDOW 次，本次：$reason），结束会话", out)
+            finish(fallbackReason, nowMillis, out)
+            return
+        }
+        softResetTimes += nowMillis
+
+        for (ep in listOf(authConn, authListener, control, controlListener)) close(ep, out)
+        authConn = null
+        authListener = null
+        wipeKey()
+        nearby = null
+        auth = null
+        phoneVersion = null
+        pendingAuthRequests.clear()
+        pendingDataChannel = null
+        pairingDeadline = null
+        reconnectDeadline = null
+        reconnectChannelDeadline = null
+        authAcceptDeadline = null
+        authDeadline = null
+        networkDeadline = null
+        joinDeadline = null
+        nearbyHandshakeDone = false
+        preHandshakeDiscards = 0
+        activeStep = WirelessStep.BLUETOOTH
+
+        val listener = listenRfcomm(WirelessChannel.BLUETOOTH_CONTROL, NearbySession.BLUETOOTH_SERVICE_UUID, false, out)
+        controlListener = listener
+        control = listener.accept
+        diag(SessionLayer.SESSION, "扫码阶段未建立会话（$reason）：已重开蓝牙控制监听回二维码等待（本窗口第 ${softResetTimes.size}/$SOFT_RESET_MAX_PER_WINDOW 次）", out)
+    }
+
     private fun finish(reason: WirelessEndReason, nowMillis: Long, out: Out) {
         if (ended) return
         ended = true
@@ -1032,6 +1099,10 @@ class WirelessReceiverSession internal constructor(
 
         /** 握手前连续收到非 Nearby 错帧达到该次数即换下一候选（1 次可能是偶发误帧，连续 2 次基本可判定协议不符）。 */
         private const val MAX_PRE_HANDSHAKE_DISCARDS = 2
+
+        /** 扫码软重置限频：60 秒滑动窗口内最多 6 次（覆盖手机弹确认页往返操作，拦截秒级自动回连风暴）。 */
+        internal const val SOFT_RESET_WINDOW_MILLIS = 60_000L
+        internal const val SOFT_RESET_MAX_PER_WINDOW = 6
 
         fun describe(e: Throwable): String = e.javaClass.simpleName + (e.message?.let { "：$it" } ?: "")
     }

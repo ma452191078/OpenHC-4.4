@@ -23,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.github.gcbond.openhc.BuildConfig
 import io.github.gcbond.openhc.IdentityLoader
 import io.github.gcbond.openhc.R
 import io.github.gcbond.openhc.connection.ConnectionUiState
@@ -473,7 +474,7 @@ internal class HomeScreen(
         )
         titles.addView(
             TextView(context).apply {
-                text = context.getString(R.string.home2_subtitle)
+                text = context.getString(R.string.home2_subtitle, BuildConfig.VERSION_NAME)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(Palette.Dim)
                 maxLines = 1

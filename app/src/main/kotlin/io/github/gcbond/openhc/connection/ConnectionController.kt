@@ -439,8 +439,9 @@ class ConnectionController(context: Context) {
         val fullScreen = settings.fullScreen
         // 先写入本次的全屏设置：screenFor 首次连接时要按它决定画布是否扣导航栏（全屏开=整屏，不留黑边）。
         DisplayArea.activeFullScreen = fullScreen
+        val uiScalePercent = settings.uiScalePercent
         val display = try {
-            DisplayPlan.resolve(DisplayArea.screenFor(app, fullScreen), ResolutionChoice.Auto, settings.fps)
+            DisplayPlan.resolve(DisplayArea.screenFor(app, fullScreen), ResolutionChoice.Auto, settings.fps, uiScalePercent)
         } catch (e: IllegalArgumentException) {
             return block(Notice.StartFailed("屏幕参数不对：${e.message}"))
         }
@@ -492,7 +493,7 @@ class ConnectionController(context: Context) {
         Log.i(
             TAG,
             "第 ${current.id} 次连接：蓝牙地址来源 ${bluetooth.source}，deviceId ${config.deviceId.take(4)}…，" +
-                "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi} GOP ${display.gop}" +
+                "画布 ${display.width}x${display.height}@${display.fps} dpi ${display.dpi}（界面大小 ${uiScalePercent}%）GOP ${display.gop}" +
                 "（全屏${if (DisplayArea.activeFullScreen) "开" else "关，让出底部导航栏 ${DisplayArea.navigationBarHeight(app)} 像素"}），控制端口 $port，" +
                 "已配对手机 ${trustStore.peerCount} 台，USB 授权宽限 ${grace}ms",
         )

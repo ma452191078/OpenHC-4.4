@@ -25,7 +25,7 @@ import io.github.gcbond.openhc.settings.AppSettings
  *
  * 宽屏：左 216dp 导航 + 右内容 pane；窄屏：导航变顶部横排 chips。
  * 低内存关键：只构建/挂载当前选中的 pane，切走就释放实例（不缓存跨段实例）。
- * 各段落（画面、媒体按键、连接方式、无线（SDK>=19）、启动、声音、诊断）都在 SettingsSections.kt 里。
+ * 各段落（画面、品牌、声音、连接方式（含有线/无线两组）、设备管理、启动、升级、诊断）都在 SettingsSections.kt 里。
  * 权限申请、跳系统设置页经经典 requestPermissions / startActivityForResult，
  * 结果由 MainActivity 路由回 [onPermissionResult] / [onActivityResult]，再切到对应段。
  */
@@ -34,12 +34,11 @@ internal class SettingsScreen(
     private val onBack: () -> Unit,
 ) : LinearLayout(context), SectionHost {
 
-    /** 左导航的九个段。 */
-    private enum class Nav { PICTURE, BRAND, AUDIO, WIRELESS, DEVICES, BOOT, CONNECTION, UPDATE, DIAG }
+    /** 左导航的八个段。 */
+    private enum class Nav { PICTURE, BRAND, AUDIO, DEVICES, BOOT, CONNECTION, UPDATE, DIAG }
 
     private val settings = AppSettings(context)
     private val host = ActivitySectionHost(context as Activity)
-    private val wirelessAvailable: Boolean get() = true // minSdk 18 起均支持无线直连配置
 
     private var current = Nav.PICTURE
 
@@ -47,10 +46,9 @@ internal class SettingsScreen(
     private var picture: PictureGroup? = null
     private var brand: BrandSection? = null
     private var audio: AudioSection? = null
-    private var wireless: WirelessSection? = null
     private var devices: DeviceManagerSection? = null
     private var boot: BootStartSection? = null
-    private var usbAutoConnect: UsbAutoConnectGroup? = null
+    private var connection: ConnectionSection? = null
     private var update: UpdateSection? = null
     private var diagnostics: DiagnosticsSection? = null
 
@@ -141,16 +139,14 @@ internal class SettingsScreen(
 
     /** 构建并挂载选中段；其余段实例释放。 */
     private fun showPane(nav: Nav) {
-        if (nav == Nav.WIRELESS && !wirelessAvailable) return
         current = nav
         content.removeAllViews()
         picture = null
         brand = null
         audio = null
-        wireless = null
         devices = null
         boot = null
-        usbAutoConnect = null
+        connection = null
         update = null
         diagnostics = null
         when (nav) {
@@ -170,11 +166,6 @@ internal class SettingsScreen(
                 audio = section
                 content.addView(section, sectionParams(0f))
             }
-            Nav.WIRELESS -> {
-                val section = WirelessSection(context)
-                wireless = section
-                content.addView(section, sectionParams(0f))
-            }
             Nav.DEVICES -> {
                 val section = DeviceManagerSection(context)
                 devices = section
@@ -186,9 +177,9 @@ internal class SettingsScreen(
                 content.addView(section, sectionParams(0f))
             }
             Nav.CONNECTION -> {
-                val group = UsbAutoConnectGroup(context)
-                usbAutoConnect = group
-                content.addView(group, sectionParams(0f))
+                val section = ConnectionSection(context)
+                connection = section
+                content.addView(section, sectionParams(0f))
             }
             Nav.UPDATE -> {
                 val section = UpdateSection(context)
@@ -210,10 +201,7 @@ internal class SettingsScreen(
             add(Triple(Nav.PICTURE, context.getString(R.string.settings_group_picture), "icons/nav_picture.svg"))
             add(Triple(Nav.BRAND, context.getString(R.string.settings_nav_brand), "icons/nav_brand.svg"))
             add(Triple(Nav.AUDIO, context.getString(R.string.settings_nav_audio), "icons/nav_audio.svg"))
-            if (wirelessAvailable) {
-                add(Triple(Nav.WIRELESS, context.getString(R.string.settings_nav_wireless), "icons/mode_wireless.svg"))
-                add(Triple(Nav.DEVICES, context.getString(R.string.settings_nav_devices), "icons/link.svg"))
-            }
+            add(Triple(Nav.DEVICES, context.getString(R.string.settings_nav_devices), "icons/link.svg"))
             add(Triple(Nav.BOOT, context.getString(R.string.settings_boot_title), "icons/nav_boot.svg"))
             add(Triple(Nav.CONNECTION, context.getString(R.string.settings_group_connection), "icons/mode_wired.svg"))
             add(Triple(Nav.UPDATE, context.getString(R.string.settings_nav_update), "icons/nav_update.svg"))

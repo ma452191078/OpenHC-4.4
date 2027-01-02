@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 设置页：画面调试开关 -->
+    <string name="settings_ui_scale">界面大小</string>
+    <string name="settings_ui_scale_default">标准</string>
+    <string name="settings_ui_scale_hint" formatted="false">只改投屏画面里手机图标、文字的大小，清晰度、流畅度不变。75% 和 65% 还没在车上试过，排版乱了就调回标准。下次连接生效。</string>
     <string name="settings_full_screen">全屏显示</string>
     <string name="settings_full_screen_hint">开：隐藏状态栏和导航栏，画面铺满整屏。关：保留导航栏并让出位置（常驻底栏遮挡画面时关闭）。下次连接生效。</string>
     <string name="settings_video_frame_pacing">按屏幕刷新节拍上屏（调试，默认开）</string>

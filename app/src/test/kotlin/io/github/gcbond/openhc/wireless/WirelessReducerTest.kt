@@ -240,6 +240,27 @@ class WirelessReducerTest {
     }
 
     @Test
+    fun pairingReadyAfterPhoneConnectedRestoresQrScanState() {
+        val connectingState = run(
+            *untilScan,
+            wireless(WirelessEvent.PhoneBluetoothConnected("02:66:77:88:99:AA")),
+            session(SessionEvent.AuthStarted(AuthMode.TRUSTED_RECONNECT)),
+        )
+        assertEquals(WirelessPhase.CONNECTING, connectingState.phase)
+        assertNull(connectingState.qrCode)
+        assertTrue(connectingState.phoneConnected)
+
+        // 扫码阶段软重置后重发 PairingReady：恢复二维码与等扫码状态、清掉「手机已连上蓝牙」标记，不换 PIN，不结束会话。
+        val restored = run(wireless(WirelessEvent.PairingReady(qr, "135790")), from = connectingState)
+        assertEquals(WirelessPhase.WAITING_FOR_SCAN, restored.phase)
+        assertNull(restored.step)
+        assertEquals(qr, restored.qrCode)
+        assertEquals("135790", restored.pinCode)
+        assertFalse(restored.phoneConnected)
+        assertTrue(restored.active)
+    }
+
+    @Test
     fun autoHoldSurvivesTheIdleTransitionsButNotANewAttempt() {
         var state = run(WirelessSignal.AutoHoldChanged(AutoHold.NO_PAIRED_PHONE))
         assertEquals(AutoHold.NO_PAIRED_PHONE, state.autoHold)

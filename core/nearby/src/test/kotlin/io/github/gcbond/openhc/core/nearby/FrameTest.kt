@@ -128,6 +128,23 @@ class FrameTest {
     }
 
     @Test
+    fun unterminatedPayloadLengthReportsRelativeOffsetAndSafeContext() {
+        val decoder = NearbyFrameDecoder()
+        // 第一帧 8 字节明文帧被消费后缓冲起点为 8；紧随其后构造载荷长度处连续 4 字节无终止位的帧，
+        // 载荷长度在帧内第 14 字节、在数组里的绝对下标是 22——报错必须报帧内偏移 14。
+        val good = NearbyFrame.plain(0, byteArrayOf(1)).encode()
+        val bad = hex("7f82818a81880102030405060708" + "00000000" + "010203")
+        decoder.feed(good + bad)
+        assertEquals(1, decoder.next()?.payload?.size)
+        val error = assertFailsWith<MalformedMessageException> { decoder.next() }
+        assertTrue(error.message!!.contains("载荷长度 EA 从帧内第 14 字节起"), error.message.orEmpty())
+        assertTrue(error.message!!.contains("帧缓冲起点 8"), error.message.orEmpty())
+        assertTrue(error.message!!.contains("失败处4字节=00000000"), error.message.orEmpty())
+        assertTrue(error.message!!.contains("outerType=2 flag=1 flagLen=10"), error.message.orEmpty())
+        assertEquals(0, decoder.buffered)
+    }
+
+    @Test
     fun encryptedFrameNeedsEightByteSeed() {
         // 标志为奇数但没有种子。
         assertFailsWith<MalformedMessageException> { decodeOne(frameBytes(0, 1, EMPTY_BYTES, byteArrayOf(1))) }

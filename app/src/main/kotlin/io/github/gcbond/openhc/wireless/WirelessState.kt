@@ -291,7 +291,7 @@ object WirelessReducer {
         if (!live(state)) return state
         return when (event) {
             is WirelessEvent.PairingReady ->
-                state.copy(phase = WirelessPhase.WAITING_FOR_SCAN, step = null, qrCode = event.qrCode, pinCode = event.pinCode)
+                state.copy(phase = WirelessPhase.WAITING_FOR_SCAN, step = null, qrCode = event.qrCode, pinCode = event.pinCode, phoneConnected = false)
             // 手机连上了，二维码没用了；连接码留着，手机万一要求手输时还看得到。
             is WirelessEvent.PhoneBluetoothConnected ->
                 connecting(state, WirelessStep.BLUETOOTH_HANDSHAKE).copy(qrCode = null, phoneConnected = true)

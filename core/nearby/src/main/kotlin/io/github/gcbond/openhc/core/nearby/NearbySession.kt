@@ -248,7 +248,8 @@ class NearbySession(
                 else -> handleUnknownLayer(frame.outerType, payload, out)
             }
         } catch (e: MalformedMessageException) {
-            out.add(NearbyEvent.InputDiscarded(e.message ?: "载荷不合法", frame.payloadView().size))
+            // 写明是哪一层，方便看诊断日志时对上是哪条消息。
+            out.add(NearbyEvent.InputDiscarded("外层类型 ${frame.outerType}：${e.message ?: "载荷不合法"}", frame.payloadView().size))
         }
     }
 

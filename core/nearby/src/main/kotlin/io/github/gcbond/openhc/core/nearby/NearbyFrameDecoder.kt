@@ -2,6 +2,7 @@ package io.github.gcbond.openhc.core.nearby
 
 import io.github.gcbond.openhc.core.common.MalformedMessageException
 import io.github.gcbond.openhc.core.common.codec.ReceiveBuffer
+import io.github.gcbond.openhc.core.common.toHex
 
 /**
  * 控制帧的流式拆帧器：TCP 一次读到的数据可能是半帧，也可能粘着好几帧。
@@ -53,11 +54,11 @@ internal class NearbyFrameDecoder(private val maxPayload: Int = DEFAULT_MAX_PAYL
             throw MalformedMessageException("首字节不是 0x7F")
         }
         var off = p + 1
-        val outerType = decodeEa(buf, off, end) ?: return null
+        val outerType = decodeEa(buf, off, end, "外层类型", p) ?: return null
         off += outerType.size
-        val flag = decodeEa(buf, off, end) ?: return null
+        val flag = decodeEa(buf, off, end, "标志", p) ?: return null
         off += flag.size
-        val flagLength = decodeEa(buf, off, end) ?: return null
+        val flagLength = decodeEa(buf, off, end, "标志段长度", p) ?: return null
         off += flagLength.size
         if (flagLength.value > MAX_FLAG_VALUE) {
             throw MalformedMessageException("标志段的值 ${flagLength.value} 字节，超过上限 $MAX_FLAG_VALUE")
@@ -65,7 +66,11 @@ internal class NearbyFrameDecoder(private val maxPayload: Int = DEFAULT_MAX_PAYL
         if (end - off < flagLength.value) return null
         val flagValue = buf.copyOfRange(off, off + flagLength.value)
         off += flagLength.value
-        val payloadLength = decodeEa(buf, off, end) ?: return null
+        // 载荷长度字段前的上下文只含 outerType、flag、flag 值前两字节（加密帧是种子 TLV 头）和失败处长度字节，不含载荷内容。
+        val context = "outerType=${outerType.value} flag=${flag.value} flagLen=${flagLength.value} " +
+            "flag头2字节=${flagValue.copyOfRange(0, minOf(2, flagValue.size)).toHex()} " +
+            "失败处4字节=${buf.copyOfRange(off, minOf(end, off + 4)).toHex()} 缓冲总长=${buffer.size}"
+        val payloadLength = decodeEa(buf, off, end, "载荷长度", p, context) ?: return null
         off += payloadLength.size
         if (payloadLength.value > maxPayload) {
             throw MalformedMessageException("载荷 ${payloadLength.value} 字节，超过上限 $maxPayload")
@@ -85,8 +90,24 @@ internal class NearbyFrameDecoder(private val maxPayload: Int = DEFAULT_MAX_PAYL
         return frame
     }
 
-    private fun decodeEa(buf: ByteArray, offset: Int, end: Int): EaValue? {
-        val packed = Ea.tryDecode(buf, offset, end)
+    private fun decodeEa(
+        buf: ByteArray,
+        offset: Int,
+        end: Int,
+        field: String,
+        frameStart: Int,
+        context: String = "",
+    ): EaValue? {
+        val packed = try {
+            Ea.tryDecode(buf, offset, end)
+        } catch (e: MalformedMessageException) {
+            val extra = if (context.isEmpty()) "" else "（$context）"
+            throw MalformedMessageException(
+                "拆帧：$field EA 从帧内第 ${offset - frameStart} 字节起连续 ${Ea.MAX_BYTES} 字节都没有终止位" +
+                    "（帧缓冲起点 $frameStart）$extra",
+                e,
+            )
+        }
         return if (packed < 0) null else EaValue((packed ushr 8).toInt(), (packed and 0xFF).toInt())
     }
 

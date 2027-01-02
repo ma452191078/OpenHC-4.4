@@ -70,6 +70,44 @@ class DisplayPlanTest {
     }
 
     @Test
+    fun uiScaleShrinksDeclaredDpiWithoutChangingCanvasOrFps() {
+        val standard = DisplayPlan.resolve(screen, ResolutionChoice.Auto, fpsSetting = 30)
+        val scaled = DisplayPlan.resolve(screen, ResolutionChoice.Auto, fpsSetting = 30, uiScalePercent = 75)
+        assertEquals(180, scaled.dpi)
+        assertEquals(1.125, scaled.density)
+        assertEquals(standard.width to standard.height, scaled.width to scaled.height)
+        assertEquals(standard.fps, scaled.fps)
+        assertEquals(204, DisplayPlan.resolve(screen, ResolutionChoice.Auto, 30, uiScalePercent = 85).dpi)
+        assertEquals(156, DisplayPlan.resolve(screen, ResolutionChoice.Auto, 30, uiScalePercent = 65).dpi)
+    }
+
+    @Test
+    fun uiScaleCombinesWithSmallerCanvasDpiCompensation() {
+        // 1280×720 在 1920×1080 上先除以 1.5 放大倍数得到 160 DPI，再乘 75% 得 120 DPI。
+        val display = DisplayPlan.resolve(
+            screen,
+            ResolutionChoice.Fixed(1280, 720),
+            fpsSetting = 30,
+            uiScalePercent = 75,
+        )
+        assertEquals(1280 to 720, display.width to display.height)
+        assertEquals(120, display.dpi)
+        assertEquals(0.75, display.density)
+    }
+
+    @Test
+    fun uiScaleHasMinimumDpiAndRejectsOutOfRangePercent() {
+        val lowDpiScreen = ScreenSpec(1920, 1080, densityDpi = 60, autoFps = 30)
+        assertEquals(60, DisplayPlan.resolve(lowDpiScreen, ResolutionChoice.Auto, 30, uiScalePercent = 1).dpi)
+        assertFailsWith<IllegalArgumentException> {
+            DisplayPlan.resolve(screen, ResolutionChoice.Auto, 30, uiScalePercent = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            DisplayPlan.resolve(screen, ResolutionChoice.Auto, 30, uiScalePercent = 101)
+        }
+    }
+
+    @Test
     fun windowSizePolicyUsesDecorWindowForWindowedProjection() {
         val emulator = ScreenSpec(1280, 800, 160, 30)
         val window = WindowSize(1280, 752)
