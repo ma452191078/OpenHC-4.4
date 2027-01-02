@@ -2,13 +2,14 @@ package io.github.gcbond.openhc.core.session
 
 import io.github.gcbond.openhc.core.hisight.AccessUnitSink
 import io.github.gcbond.openhc.core.hisight.HiSightInput
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/** 驱动真实 [ReceiverSession] 验证触摸通道路由：固定通道、DMSDP 回退、不回放 UIBC、断连清理。 */
+/**
+ * 防回归保护（0.1.5 事故）：即便 DMSDP 加密已就绪，触摸也必须走 UIBC（[io.github.gcbond.openhc.core.hisight.HiSightInput.Touch]
+ * 原样交给 hisight 层），绝不往 DMSDP type=4 发 MotionEvent Parcel——手机端会静默丢弃导致全屏触摸失效且本地不报错。
+ */
 class ReceiverSessionTouchTest {
 
     private inner class Harness {
@@ -88,96 +89,52 @@ class ReceiverSessionTouchTest {
         }
     }
 
-    private fun ByteArray.parcelAction() = ByteBuffer.wrap(this).order(ByteOrder.LITTLE_ENDIAN).getInt(20)
-
     @Test
-    fun dmsdpGestureLocksChannelWhenEncryptionFlagDrops() {
+    fun touchAlwaysUsesUibcEvenWhenDmsdpEncryptedAndDeviceDataThrows() {
         val d = Harness().apply { toPlaying() }
+        // 最坏情况：DMSDP 显示已加密且可用，同时只要碰到 sendDeviceData 就炸——触摸也不许去碰它。
         d.layers.dmsdp.isEncryptedFlag = true
-        d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
-        val countAfterDown = d.layers.dmsdp.deviceDataSent.size
-        assertTrue(countAfterDown >= 1)
+        d.layers.dmsdp.onSendDeviceData = { error("触摸严禁走 DMSDP type=4 注入") }
 
-        // 手势中途加密状态标识变化：仍按锁定的 DMSDP 通道走，不静默切到 UIBC。
-        d.layers.dmsdp.isEncryptedFlag = false
-        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1)
-        d.sendTouch(HiSightInput.Touch.Action.UP, 1)
-        assertTrue(d.layers.dmsdp.deviceDataSent.size > countAfterDown, "MOVE 应继续发在 DMSDP 通道")
-        assertTrue(d.layers.hisight.inputsSent.isEmpty(), "锁定 DMSDP 的手势不得混入 UIBC 事件")
+        d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
+        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0)
+        d.sendTouch(HiSightInput.Touch.Action.UP, 0)
+
+        assertTrue(d.layers.dmsdp.deviceDataSent.isEmpty(), "任何触摸都不允许产生 DMSDP type=4 设备数据报文")
+        assertEquals(
+            listOf(HiSightInput.Touch.Action.DOWN, HiSightInput.Touch.Action.MOVE, HiSightInput.Touch.Action.UP),
+            d.layers.hisight.inputsSent.map { (it as HiSightInput.Touch).action },
+        )
     }
 
     @Test
-    fun dmsdpDownFailureFallsBackToUibcWithCleanState() {
+    fun multiTouchSnapshotsAreDeliveredToUibcUnchanged() {
         val d = Harness().apply { toPlaying() }
         d.layers.dmsdp.isEncryptedFlag = true
-        d.layers.dmsdp.onSendDeviceData = { throw IllegalStateException("通道不可用") }
 
         d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
-        assertEquals(1, d.layers.hisight.inputsSent.size)
-        val first = d.layers.hisight.inputsSent.first() as HiSightInput.Touch
-        assertEquals(HiSightInput.Touch.Action.DOWN, first.action)
-        assertEquals(listOf(0), first.points.map { it.id })
-        val dmsdpAttemptsAfterDown = d.layers.dmsdp.deviceDataSent.size
+        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1, 2)
+        d.sendTouch(HiSightInput.Touch.Action.UP, 2)
 
-        // 回退后本组后续 MOVE/UP 全部留在 UIBC，不再尝试 DMSDP，也不重复发 DOWN。
-        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1)
-        d.sendTouch(HiSightInput.Touch.Action.UP, 1)
-        assertEquals(dmsdpAttemptsAfterDown, d.layers.dmsdp.deviceDataSent.size)
-        assertEquals(listOf(HiSightInput.Touch.Action.DOWN, HiSightInput.Touch.Action.MOVE, HiSightInput.Touch.Action.UP),
-            d.layers.hisight.inputsSent.map { (it as HiSightInput.Touch).action })
+        val touches = d.layers.hisight.inputsSent.map { it as HiSightInput.Touch }
+        assertEquals(3, touches.size)
+        assertEquals(listOf(0), touches[0].points.map { it.id })
+        assertEquals(listOf(0, 1, 2), touches[1].points.map { it.id })
+        assertEquals(listOf(2), touches[2].points.map { it.id })
+        assertTrue(d.layers.dmsdp.deviceDataSent.isEmpty())
     }
 
     @Test
-    fun dmsdpMidGestureFailureDoesNotReplayUibcAndNextGestureRecovers() {
+    fun touchIsIgnoredAfterSessionEndsWhileKeysRemainClean() {
         val d = Harness().apply { toPlaying() }
-        d.layers.dmsdp.isEncryptedFlag = true
         d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
-        assertTrue(d.layers.hisight.inputsSent.isEmpty())
-
-        // 第 2 指按下/移动时 DMSDP 抛异常：不得把 MOVE 丢给从未收到 DOWN 的 UIBC，也不得抛异常给调用方。
-        d.layers.dmsdp.onSendDeviceData = { throw IllegalStateException("mid broken") }
-        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1)
-        d.sendTouch(HiSightInput.Touch.Action.UP, 1)
-        assertTrue(d.layers.hisight.inputsSent.isEmpty(), "DMSDP 中途失败后不得向 UIBC 回放孤立 MOVE/UP")
-
-        // 本组已彻底收尾：下一组手势在 DMSDP 不可用时干净走 UIBC DOWN。
-        d.layers.dmsdp.isEncryptedFlag = false
-        d.sendTouch(HiSightInput.Touch.Action.DOWN, 5)
-        val last = d.layers.hisight.inputsSent.last() as HiSightInput.Touch
-        assertEquals(HiSightInput.Touch.Action.DOWN, last.action)
-        assertEquals(listOf(5), last.points.map { it.id })
-    }
-
-    @Test
-    fun sessionDisconnectTerminatesDmsdpTouchesAndStopsFurtherInput() {
-        val d = Harness().apply { toPlaying() }
-        d.layers.dmsdp.isEncryptedFlag = true
-        d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
-        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1)
-        d.layers.dmsdp.deviceDataSent.clear()
+        val beforeStop = d.layers.hisight.inputsSent.size
 
         d.session.stop(d.now)
-        assertTrue(d.layers.dmsdp.deviceDataSent.isNotEmpty(), "断连前应对 DMSDP 活动触点发出释放")
-        assertEquals(MotionEventParcel.ACTION_UP, d.layers.dmsdp.deviceDataSent.last().parcelAction())
-        val lastUpSize = ByteBuffer.wrap(d.layers.dmsdp.deviceDataSent.last()).order(ByteOrder.LITTLE_ENDIAN).getInt(4)
-        assertEquals(1, lastUpSize)
 
-        val afterStop = d.session.sendInput(HiSightInput.Touch(HiSightInput.Touch.Action.DOWN, listOf(HiSightInput.Point(0, 1, 2)), 100, 100))
-        assertTrue(afterStop.isEmpty())
+        val out = d.sendTouch(HiSightInput.Touch.Action.MOVE, 0)
+        assertTrue(out.isEmpty())
+        assertEquals(beforeStop, d.layers.hisight.inputsSent.size, "会话结束后不得再向手机发触摸")
     }
 
-    @Test
-    fun uibcPathKeepsSnapshotSemanticsWhenDmsdpNotEncrypted() {
-        val d = Harness().apply { toPlaying() }
-        d.layers.dmsdp.isEncryptedFlag = false
-        d.sendTouch(HiSightInput.Touch.Action.DOWN, 0)
-        d.sendTouch(HiSightInput.Touch.Action.MOVE, 0, 1)
-        d.sendTouch(HiSightInput.Touch.Action.UP, 1)
-
-        assertTrue(d.layers.dmsdp.deviceDataSent.isEmpty())
-        val touches = d.layers.hisight.inputsSent.map { it as HiSightInput.Touch }
-        assertEquals(listOf(HiSightInput.Touch.Action.DOWN, HiSightInput.Touch.Action.MOVE, HiSightInput.Touch.Action.UP), touches.map { it.action })
-        assertEquals(2, touches[1].points.size)
-        assertEquals(1, touches[2].points.size, "UIBC 的 UP 按契约只带 1 个触点结束整组手势")
-    }
 }
