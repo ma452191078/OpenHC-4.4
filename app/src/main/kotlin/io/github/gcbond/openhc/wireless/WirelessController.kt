@@ -40,6 +40,7 @@ import io.github.gcbond.openhc.core.session.SocketRunner
 import io.github.gcbond.openhc.core.session.VideoParameters
 import io.github.gcbond.openhc.diagnostics.LogRecorder
 import io.github.gcbond.openhc.hicar.HicarMetadataPolicy
+import io.github.gcbond.openhc.core.auth.AuthFailure
 import io.github.gcbond.openhc.core.session.WirelessEndReason
 import io.github.gcbond.openhc.core.session.WirelessEvent
 import io.github.gcbond.openhc.core.session.WirelessReceiverConfig
@@ -1268,7 +1269,7 @@ class WirelessController(
     private class ReconnectTarget(val address: String, val name: String)
 
     /** 有线在等插线时来了要拨的手机：等有线停好后再拨。 */
-    private class PendingReconnect(val address: String, val why: String)
+    private class PendingReconnect(val address: String, val why: String, val preemptWired: Boolean = true, val silentBackoffAfterStart: Long? = null)
 
     /** 本机为什么停掉这次连接（会话自己结束的为 null）。决定之后自动回连多久再来。 */
     private enum class StopReason {
@@ -1355,7 +1356,18 @@ class WirelessController(
             onChannelSuspect = { consecutive -> onAudioChannelSuspect(this, consecutive) },
         )
         val mic: MicInput = MicInput(app, AUDIO_ID_BASE + id)
-        val session: WirelessReceiverSession = WirelessReceiverSession(config, sink, audio, mic)
+        val savedChannel = phoneAddress?.let { wirelessPrefs.rfcommChannelFor(it) } ?: 0
+        val badChannels = phoneAddress?.let { wirelessPrefs.rfcommBadChannelsFor(it) } ?: emptySet()
+        val session: WirelessReceiverSession = WirelessReceiverSession(
+            config, sink, audio, mic,
+            reconnectCandidateChannels = WirelessReceiverSession.reconnectCandidateOrder(savedChannel.takeIf { it > 0 }, badChannels),
+            onReconnectChannelConnected = { channel ->
+                phoneAddress?.let { addr -> wirelessPrefs.saveRfcommChannel(addr, channel) }
+            },
+            onReconnectChannelUnresponsive = { channel ->
+                phoneAddress?.let { addr -> wirelessPrefs.markRfcommUnresponsive(addr, channel) }
+            },
+        )
         private val results = RunnerResults()
         val executor = WirelessPlatformExecutor(
             openRfcomm = { name, uuid, events ->
@@ -1747,7 +1759,8 @@ class WirelessController(
             pendingAfterWait = null
             Log.i(TAG, "扫码等待已停，接着主动回连手机（${pending.why}）")
             // 这里都是要主动拨手机的路径（点开始连接、手机蓝牙连上、打开应用自动连接）：有线只是等插线时让它先停下。
-            beginReconnect(pending.address, pending.why, preemptWired = true)
+            beginReconnect(pending.address, pending.why, preemptWired = pending.preemptWired)
+            pending.silentBackoffAfterStart?.let { silentRetryDelayMs = it }
             return
         }
         // 掉流/音频不通重连：进受管 recoveryRetry（不看「自动连接手机」开关以免用户在等画面，但必须尊重停止/切有线，且不抢占）。
@@ -1832,7 +1845,9 @@ class WirelessController(
         }
         // 自动回连没连上手机：不回「未开始」，直接退回二维码静默等待（手机回来或新手机扫码都能连上）。
         if (current.kind != Kind.MANUAL && !current.projected && current.stopReason != StopReason.USER) {
-            beginWaitingAfterSilent()
+            val reason = (current.endCause as? WirelessEndCause.Session)?.reason
+            val notTrusted = reason is WirelessEndReason.AuthFailed && reason.failure is AuthFailure.NotTrusted
+            beginWaitingAfterSilent(notTrustedFailure = notTrusted)
         }
     }
 
@@ -1845,63 +1860,114 @@ class WirelessController(
         return projection.reason == HiSightEndReason.PEER_TEARDOWN
     }
 
-    /** 自动回连没连上：已配对留在等待页，未配对才回到二维码；起不来再排静默重试（这次失败翻倍间隔）。 */
-    private fun beginWaitingAfterSilent() {
+    /**
+     * 自动回连没连上：界面在前台时二维码照常展示，同时继续按 4→8→16→32→60s 排静默退避重试。
+     * （旧实现前台 begin(Kind.MANUAL) 把 attempt 占上后 attempt == null 不成立，导致手机只是晚几十秒就绪也永远不再重试。）
+     * 未信任（NotTrusted）或无配对记录时重试无意义，只停在二维码等扫码。
+     */
+    private fun beginWaitingAfterSilent(notTrustedFailure: Boolean = false) {
         if (attempt != null || userStopped) return
         if (!uiVisible()) {
             silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
             scheduleSilentRetry()
             return
         }
-        Log.i(TAG, "自动回连没连上手机，显示二维码等待扫码")
-        begin(Kind.MANUAL)
-        if (attempt == null) {
-            silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
-            scheduleSilentRetry()
+        val retryAllowed = WirelessRetryBackoff.canScheduleSilentRetry(
+            userStopped = userStopped,
+            autoEnabled = wirelessPrefs.connectOnBluetooth,
+            lastPhone = wirelessPrefs.lastPhone,
+            uiVisible = true,
+            notTrustedFailure = notTrustedFailure,
+        )
+        if (!retryAllowed) {
+            Log.i(TAG, "自动回连未成功且不满足静默重试条件（未信任=$notTrustedFailure），显示二维码等待扫码")
+            begin(Kind.MANUAL)
+            return
         }
+        val delayMs = silentRetryDelayMs
+        val nextBackoff = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
+        Log.i(TAG, "自动回连没连上手机，显示二维码等待扫码，同时 ${delayMs / 1000} 秒后继续静默重试")
+        begin(Kind.MANUAL)
+        // begin() 会把间隔重置为最短 4s；恢复推进后的退避间隔供下一次失败后使用。
+        silentRetryDelayMs = nextBackoff
+        scheduleSilentRetry(delayMs)
     }
 
     /**
      * 自动回连没连上手机后，安静地排队再试一次：界面在前台才重试（后台开不了热点），
      * 没有已知手机、用户点过停止、或前置条件不满足就不排；拨不出去时按退避间隔继续等。
      */
-    private fun scheduleSilentRetry() {
+    private fun scheduleSilentRetry(delayMs: Long = silentRetryDelayMs) {
         if (silentRetry != null) return
         if (!wirelessPrefs.connectOnBluetooth) return
         if (wirelessPrefs.lastPhone == null) return
         if (!uiVisible()) return
-        val delay = silentRetryDelayMs
-        Log.i(TAG, "自动回连没连上手机：${delay / 1000} 秒后再静默重试（界面留在首页等手机）")
+        Log.i(TAG, "自动回连没连上手机：${delayMs / 1000} 秒后再静默重试（界面留在二维码页等扫码/回连）")
         val retry = object : Runnable {
             override fun run() {
                 silentRetry = null
-                if (attempt != null) return
-                val last = wirelessPrefs.lastPhone ?: return
-                if (wirelessPrefs.wiredOnly) return
-                if (!wirelessPrefs.connectOnBluetooth) {
-                    Log.i(TAG, "「自动连接手机」关掉了，静默重试停止")
+                autoRetryPending = false
+                val current = attempt
+                if (current != null) {
+                    // 只替换由 beginWaitingAfterSilent 拉起的空闲二维码会话，绝不打断已经在连真手机的会话。
+                    val isIdleQrWaiting = current.kind == Kind.MANUAL && !current.phoneSeen && !current.tearingDown
+                    if (!isIdleQrWaiting) return
+                    val qrHold = ReconnectPolicy.hold(reconnectConditions(forDial = true))
+                    if (qrHold != AutoHold.READY) {
+                        scheduleOrFinishOnHold(qrHold)
+                        return
+                    }
+                    if (!uiVisible()) {
+                        Log.i(TAG, "静默重试到点时界面已不在前台，先不拉起热点，等回前台或手机蓝牙再连")
+                        return
+                    }
+                    Log.i(TAG, "静默重试时间到：停掉二维码等待改为自动回连手机（不抢占其他正在投屏的连接）")
+                    pendingAfterWait = PendingReconnect(lastAddress(), "静默重试", preemptWired = false, silentBackoffAfterStart = silentRetryDelayMs)
+                    current.stopReason = StopReason.YIELD
+                    current.causes.onUserStop()
+                    apply(WirelessSignal.StopRequested)
+                    teardown(current)
+                    return
+                }
+                val hold = ReconnectPolicy.hold(reconnectConditions(forDial = true))
+                if (hold != AutoHold.READY) {
+                    scheduleOrFinishOnHold(hold)
                     return
                 }
                 if (!uiVisible()) {
                     Log.i(TAG, "界面不在前台，静默重试先停下；回到界面或手机蓝牙再连上时接着来")
                     return
                 }
-                val hold = ReconnectPolicy.hold(reconnectConditions(forDial = true))
-                if (hold != AutoHold.READY) {
-                    Log.i(TAG, "静默重试暂停：$hold")
-                    return
-                }
-                beginReconnect(last, "静默重试", preemptWired = false, uiOpening = true)
-                if (attempt == null) {
-                    // 这次还是没拨成（读不到设备名等）：退避后再试，不提示失败。
+                val nextBackoff = silentRetryDelayMs
+                beginReconnect(lastAddress(), "静默重试", preemptWired = false, uiOpening = true)
+                // beginReconnect 若真起了会话会在 begin 里把间隔重置 4s：恢复推进后的退避供下一次失败使用。
+                silentRetryDelayMs = nextBackoff
+                if (attempt == null && !userStopped) {
+                    // 这次没拨成（例如被短暂前台时机拦下）：退避后再试，不提示失败。
+                    val followDelay = silentRetryDelayMs
                     silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
-                    scheduleSilentRetry()
+                    scheduleSilentRetry(followDelay)
                 }
             }
+
+            private fun lastAddress(): String = wirelessPrefs.lastPhone ?: ""
         }
         silentRetry = retry
         autoRetryPending = true
-        handler.postDelayed(retry, delay)
+        handler.postDelayed(retry, delayMs)
+    }
+
+    /** 非 READY 条件自持时：临时可恢复（如蓝牙暂时关着）继续按退避排；用户/设置类禁止条件直接停掉静默重试。 */
+    private fun scheduleOrFinishOnHold(hold: AutoHold) {
+        if (WirelessRetryBackoff.isTransientHoldRetryable(hold) && !userStopped && wirelessPrefs.connectOnBluetooth) {
+            val nextDelay = silentRetryDelayMs
+            silentRetryDelayMs = WirelessRetryBackoff.nextSilentDelay(silentRetryDelayMs)
+            Log.i(TAG, "静默重试暂缓：$hold，${nextDelay / 1000} 秒后再看")
+            scheduleSilentRetry(nextDelay)
+        } else {
+            autoRetryPending = false
+            Log.i(TAG, "静默重试停止：$hold")
+        }
     }
 
     /** 停掉排着的静默重试（用户开始/停止、真开始一次连接时）。 */
@@ -1995,7 +2061,7 @@ class WirelessController(
 
     private companion object {
         /** 同一台手机两次车机主动回连之间至少隔这么久。 */
-        const val RECONNECT_COOLDOWN_MS = 60_000L
+        const val RECONNECT_COOLDOWN_MS = 15_000L
 
 
         /** 车机主动回连时界面不在前台：带到前台后等这么久再拨（界面一般 1 秒内出来；出不来也照拨）。 */

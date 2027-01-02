@@ -56,7 +56,45 @@ class WirelessPreferences(context: Context) {
     /** 最近一次用无线连成功的手机（大写的蓝牙地址）：打开本应用时拨它。 */
     val lastPhone: String? get() = knownPhoneList.lastOrNull()
 
-    /** 配对成功时记下的这台手机的蓝牙名称；老记录或当时读不到时为 null。 */
+    /** 这台手机上次经 Nearby 握手验证成功的 RFCOMM 控制通道号（没有记录返回 0）。 */
+    fun rfcommChannelFor(address: String): Int =
+        prefs.getInt(rfcommChannelKey(address), 0).takeIf { it in 1..30 } ?: 0
+
+    /**
+     * 记下这台手机验证成功的控制通道：下次自动回连优先先试它，避免每次在别的蓝牙服务占用的假通道上白等超时。
+     * 同时把该通道从「假通道」名单里去掉（例如手机重分端口后原来的好通道挪到了别的号）。
+     */
+    @Synchronized
+    fun saveRfcommChannel(address: String, channel: Int) {
+        if (channel !in 1..30) return
+        val badKey = rfcommBadChannelsKey(address)
+        val nextBad = badChannelsAfterSuccess(rfcommBadChannelsFor(address), channel)
+        prefs.edit {
+            putInt(rfcommChannelKey(address), channel)
+            if (nextBad.isEmpty()) remove(badKey) else putStringSet(badKey, encodeRfcommBadChannels(nextBad))
+        }
+    }
+
+    /** 这台手机「RFCOMM 能连上但没完成 Nearby 握手」的候选通道集合；回连排序时沉到队尾，不直接删掉。 */
+    fun rfcommBadChannelsFor(address: String): Set<Int> =
+        parseRfcommBadChannels(prefs.getStringSet(rfcommBadChannelsKey(address), null))
+
+    /**
+     * 记下这个通道连上后没完成 Nearby 握手（下次回连排到最后兜底）。
+     * 如果它恰好是之前记的首选成功通道，一并撤掉首选，免得下次还把它放第一个白等。
+     */
+    @Synchronized
+    fun markRfcommUnresponsive(address: String, channel: Int) {
+        if (channel !in 1..30) return
+        val badKey = rfcommBadChannelsKey(address)
+        val nextBad = badChannelsAfterUnresponsive(rfcommBadChannelsFor(address), channel)
+        val savedPreferred = rfcommChannelFor(address)
+        prefs.edit {
+            putStringSet(badKey, encodeRfcommBadChannels(nextBad))
+            if (savedPreferred == channel) remove(rfcommChannelKey(address))
+        }
+    }
+
     fun phoneName(address: String): String? =
         prefs.getString(nameKey(address), null)?.takeIf { it.isNotBlank() }
 
@@ -114,6 +152,8 @@ class WirelessPreferences(context: Context) {
             putString(KEY_KNOWN_PHONES, next.joinToString(","))
             remove(nameKey(key))
             remove(timeKey(key))
+            remove(rfcommChannelKey(key))
+            remove(rfcommBadChannelsKey(key))
         }
         return true
     }
@@ -139,10 +179,28 @@ class WirelessPreferences(context: Context) {
         /** 每台设备另存的名称、配对时间（按蓝牙地址做键，避免把名字、时间挤进地址列表里要转义）。 */
         private const val KEY_DEVICE_NAME_PREFIX = "device_name_"
         private const val KEY_DEVICE_PAIRED_AT_PREFIX = "device_paired_at_"
+        private const val KEY_RFCOMM_CHANNEL_PREFIX = "rfcomm_channel_"
+        private const val KEY_RFCOMM_BAD_CHANNELS_PREFIX = "rfcomm_bad_channels_"
 
         private fun nameKey(address: String): String = KEY_DEVICE_NAME_PREFIX + address.trim().uppercase()
 
         private fun timeKey(address: String): String = KEY_DEVICE_PAIRED_AT_PREFIX + address.trim().uppercase()
+
+        private fun rfcommChannelKey(address: String): String = KEY_RFCOMM_CHANNEL_PREFIX + address.trim().uppercase()
+
+        private fun rfcommBadChannelsKey(address: String): String = KEY_RFCOMM_BAD_CHANNELS_PREFIX + address.trim().uppercase()
+
+        internal fun parseRfcommBadChannels(raw: Set<String>?): Set<Int> =
+            raw.orEmpty().mapNotNull { it.toIntOrNull() }.filter { it in 1..30 }.toSortedSet()
+
+        internal fun encodeRfcommBadChannels(channels: Set<Int>): Set<String> =
+            channels.filter { it in 1..30 }.sorted().map { it.toString() }.toCollection(LinkedHashSet())
+
+        internal fun badChannelsAfterSuccess(bad: Set<Int>, successChannel: Int): Set<Int> =
+            bad.filter { it in 1..30 && it != successChannel }.toSortedSet()
+
+        internal fun badChannelsAfterUnresponsive(bad: Set<Int>, channel: Int): Set<Int> =
+            (bad + channel).filter { it in 1..30 }.toSortedSet()
 
         /** 「连成功过的手机」最多记几台。 */
         const val MAX_KNOWN_PHONES = 20

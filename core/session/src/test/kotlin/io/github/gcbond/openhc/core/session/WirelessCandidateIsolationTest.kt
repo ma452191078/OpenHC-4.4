@@ -83,25 +83,25 @@ class WirelessCandidateIsolationTest {
         mapNotNull { (it as? WirelessOutput.Common)?.output as? SessionEvent.Diagnostic }
 
     @Test
-    fun candidateOrderPrioritizesSevenAndEightThenSixAndPassesNoSdpFallback() {
+    fun candidateOrderPrioritizesSixThenSevenAndPassesNoSdpFallback() {
         assertContentEquals(
-            intArrayOf(7, 8, 6, 9, 10, 11, 12, 5, 13, 14),
+            intArrayOf(6, 7, 8, 9, 10, 11, 12, 5, 13, 14),
             WirelessReceiverSession.RECONNECT_CANDIDATE_CHANNELS,
         )
         val d = Driver()
         val first = d.startReconnect()
         val connect1 = first.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
         assertEquals(WirelessChannel.BLUETOOTH_CONTROL, connect1.channel)
-        assertEquals(7, connect1.rfcommChannel)
+        assertEquals(6, connect1.rfcommChannel)
         assertFalse(connect1.sdpFallback, "控制候选直连禁止内部退回 SDP")
 
-        // 候选 1 在连接阶段就失败：输出先关旧连接，再拨候选 2（通道 8），不并发两路。
+        // 候选 1 在连接阶段就失败：输出先关旧连接，再拨候选 2（通道 7），不并发两路。
         val switched = d.record(d.session.onIoError(connect1.id, "连接失败", d.now))
         val closeIdx = switched.indexOfFirst { it is WirelessAction.RfcommClose && it.id == connect1.id }
         val connect2Idx = switched.indexOfFirst { it is WirelessAction.ConnectRfcomm }
         assertTrue(closeIdx in 0 until connect2Idx, "先发出旧候选关闭再发新候选拨号")
         val connect2 = switched.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
-        assertEquals(8, connect2.rfcommChannel)
+        assertEquals(7, connect2.rfcommChannel)
         assertFalse(connect2.sdpFallback)
         assertNotEquals(connect1.id, connect2.id)
     }
@@ -112,10 +112,10 @@ class WirelessCandidateIsolationTest {
         d.startReconnect()
         val id1 = d.controlConnectId()
         d.record(d.session.onConnected(id1, d.now))
-        d.record(d.session.onTick(d.now + 3_000L)) // 3 秒未握手成功，切到候选 2（通道 8）
+        d.record(d.session.onTick(d.now + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS)) // 握手窗口内没成功，切到候选 2（通道 7）
         val id2 = d.controlConnectId()
         assertNotEquals(id1, id2)
-        assertEquals(8, d.rfcommConnects.getValue(WirelessChannel.BLUETOOTH_CONTROL).rfcommChannel)
+        assertEquals(7, d.rfcommConnects.getValue(WirelessChannel.BLUETOOTH_CONTROL).rfcommChannel)
 
         val callsBefore = d.layers.calls.size
         assertTrue(d.session.onData(id1, byteArrayOf(0x01, 0x02, 0x7F, 0x7F), 0, 4, d.now).isEmpty())
@@ -164,13 +164,86 @@ class WirelessCandidateIsolationTest {
         }
 
         val diag1 = d.btData(WirelessChannel.BLUETOOTH_CONTROL, "bad").diagnostics()
-        assertTrue(diag1.any { "InputDiscarded" in it.message && "当前候选 RFCOMM 通道 7" in it.message }, diag1.toString())
+        assertTrue(diag1.any { "InputDiscarded" in it.message && "当前候选 RFCOMM 通道 6" in it.message }, diag1.toString())
 
-        d.record(d.session.onTick(d.now + 3_000L))
+        d.record(d.session.onTick(d.now + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS))
         val id2 = d.controlConnectId()
         d.record(d.session.onConnected(id2, d.now))
         val diag2 = d.btData(WirelessChannel.BLUETOOTH_CONTROL, "bad").diagnostics()
-        assertTrue(diag2.any { "InputDiscarded" in it.message && "当前候选 RFCOMM 通道 8" in it.message }, diag2.toString())
+        assertTrue(diag2.any { "InputDiscarded" in it.message && "当前候选 RFCOMM 通道 7" in it.message }, diag2.toString())
+    }
+
+    @Test
+    fun silentTimeoutReportsUnresponsiveOnlyAfterSocketConnectedAndRespectsShortWindow() {
+        val unresponsive = ArrayList<Int>()
+        val connected = ArrayList<Int>()
+        val session = WirelessReceiverSession(
+            WirelessSynthetic.config(), AccessUnitSink { }, FakeWirelessLayers(),
+            onReconnectChannelConnected = { connected += it },
+            onReconnectChannelUnresponsive = { unresponsive += it },
+        )
+        val startOut = session.startReconnect(WirelessSynthetic.PHONE_BLUETOOTH, "Phone", 1_000L)
+        val c1 = startOut.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
+        assertEquals(6, c1.rfcommChannel)
+
+        // 纯连接失败（socket 没连上）只换候选，不算「占端口假通道」，不上报。
+        val afterC1Fail = session.onIoError(c1.id, "连接失败", 1_100L)
+        val c2 = afterC1Fail.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
+        assertEquals(7, c2.rfcommChannel)
+        assertTrue(unresponsive.isEmpty(), "没连上 socket 的通道不上报假通道")
+
+        // 连上 socket 后 1.2 秒内没握手完成：1.19s 还不切，满 1.2s 切到通道 8 并上报通道 7。
+        session.onConnected(c2.id, 1_200L)
+        val early = session.onTick(1_200L + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS - 1)
+        assertTrue(early.none { it is WirelessAction.ConnectRfcomm }, "未满 1.2 秒不提前切")
+        assertTrue(unresponsive.isEmpty())
+
+        val switched = session.onTick(1_200L + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS)
+        assertEquals(8, switched.filterIsInstance<WirelessAction.ConnectRfcomm>().single().rfcommChannel)
+        assertEquals(listOf(7), unresponsive)
+
+        // 切到通道 8 后还没连上 socket 就超时：属于连接阶段超时，不重复也不误报假通道。
+        session.onTick(10_000L)
+        assertEquals(listOf(7), unresponsive)
+    }
+
+    @Test
+    fun consecutivePreHandshakeDiscardsSwitchAndReportOnceButPostHandshakeNeverSwitches() {
+        val unresponsive = ArrayList<Int>()
+        val layers = FakeWirelessLayers()
+        layers.bluetooth.onFeed = { text ->
+            when (text) {
+                "bad" -> listOf(BluetoothOutput.Note("InputDiscarded(合成错帧)"))
+                "hs" -> listOf(BluetoothOutput.HandshakeCompleted(true))
+                else -> emptyList()
+            }
+        }
+        val session = WirelessReceiverSession(
+            WirelessSynthetic.config(), AccessUnitSink { }, layers,
+            onReconnectChannelUnresponsive = { unresponsive += it },
+        )
+        val c1 = session.startReconnect(WirelessSynthetic.PHONE_BLUETOOTH, "Phone", 1_000L)
+            .filterIsInstance<WirelessAction.ConnectRfcomm>().single()
+        session.onConnected(c1.id, 1_010L)
+
+        // 第 1 次错帧只记诊断不换候选；第 2 次连续错帧立即切下一候选并上报 6。
+        val once = session.onData(c1.id, "bad".toByteArray(), 0, 3, 1_020L)
+        assertTrue(once.none { it is WirelessAction.ConnectRfcomm }, "单次错帧不误切")
+        val twice = session.onData(c1.id, "bad".toByteArray(), 0, 3, 1_030L)
+        assertEquals(7, twice.filterIsInstance<WirelessAction.ConnectRfcomm>().single().rfcommChannel)
+        assertEquals(listOf(6), unresponsive)
+
+        // 连上候选 2 后正常握手完成：之后再来多少 InputDiscarded 都只记诊断，绝不切走。
+        val c2 = twice.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
+        session.onConnected(c2.id, 1_040L)
+        val hs = session.onData(c2.id, "hs".toByteArray(), 0, 2, 1_050L)
+        assertTrue(hs.any { it is WirelessEvent.BluetoothHandshakeCompleted })
+        repeat(4) {
+            val after = session.onData(c2.id, "bad".toByteArray(), 0, 3, 1_060L + it)
+            assertTrue(after.none { o -> o is WirelessAction.ConnectRfcomm }, "握手完成后绝不因 InputDiscarded 切通道")
+        }
+        assertFalse(session.isEnded)
+        assertEquals(listOf(6), unresponsive)
     }
 
     @Test

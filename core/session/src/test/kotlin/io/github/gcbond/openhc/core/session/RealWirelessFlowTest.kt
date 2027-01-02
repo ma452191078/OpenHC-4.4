@@ -258,7 +258,7 @@ class RealWirelessFlowTest {
         val phoneName = "车主的Mate 70 Pro"
         val nameBytes = phoneName.toByteArray()
 
-        // 车机连手机的蓝牙控制服务（FE35，从候选通道 7 开始直连并逐个验证握手），不开监听、不出二维码。
+        // 车机连手机的蓝牙控制服务（FE35，从默认首选候选通道直连并逐个验证握手），不开监听、不出二维码。
         assertTrue(run(session.startReconnect(WirelessSynthetic.PHONE_BLUETOOTH, phoneName, now)).none { it is WirelessEvent.PairingReady })
         val control = connects.getValue(WirelessChannel.BLUETOOTH_CONTROL)
         assertEquals("0000fe35-0000-1000-8000-00805f9b34fb", control.uuid.toString())

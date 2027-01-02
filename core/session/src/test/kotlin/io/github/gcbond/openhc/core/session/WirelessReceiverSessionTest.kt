@@ -819,16 +819,17 @@ class WirelessReceiverSessionTest {
     }
 
     @Test
-    fun reconnectRotatesPastSilentChannel7ToNextCandidate() {
-        // 复刻 CS11 真机现象：通道 7 socket 连上了，但对面是别的服务、5 秒不回握手；应改试通道 8 并握手成功。
+    fun reconnectRotatesPastSilentFirstCandidateToNext() {
+        // 复刻真机现象：候选通道 socket 连上了，但对面是别的服务不回握手；应在 1.2 秒候选超时后改试下一候选并成功。
         val d = Driver()
         val candidates = WirelessReceiverSession.RECONNECT_CANDIDATE_CHANNELS
         assertTrue("rfcomm-connect BLUETOOTH_CONTROL $controlUuid 通道 ${candidates[0]}" in d.startReconnect())
         d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
-        // 连上后 3 秒没握手成功（会话自己的候选超时比 Nearby 5 秒先触发），换下一个候选通道。
+        // 连上后 1.2 秒没握手成功（会话自己的候选超时比 Nearby 5 秒先触发），换下一个候选通道。
+        val switched = d.tick(d.now + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS)
         assertEquals(
-            listOf("rfcomm-close BLUETOOTH_CONTROL", "diag", "rfcomm-connect BLUETOOTH_CONTROL $controlUuid 通道 ${candidates[1]}"),
-            d.tick(d.now + 3_000L),
+            listOf("diag", "rfcomm-close BLUETOOTH_CONTROL", "diag", "rfcomm-connect BLUETOOTH_CONTROL $controlUuid 通道 ${candidates[1]}"),
+            switched,
         )
         assertFalse(d.session.isEnded)
         assertEquals(
@@ -846,11 +847,11 @@ class WirelessReceiverSessionTest {
         val d = Driver()
         val candidates = WirelessReceiverSession.RECONNECT_CANDIDATE_CHANNELS
         d.startReconnect()
-        var at = d.now + 3_000L
+        var at = d.now + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS
         for (i in candidates.indices) {
             d.btConnected(WirelessChannel.BLUETOOTH_CONTROL)
             d.tick(at)
-            at += 3_000L
+            at += WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS
             if (i < candidates.size - 1) assertFalse(d.session.isEnded)
         }
         assertEquals("蓝牙控制通道失败（连上后握手没完成（已试完候选 RFCOMM 通道））", d.ended().toString())

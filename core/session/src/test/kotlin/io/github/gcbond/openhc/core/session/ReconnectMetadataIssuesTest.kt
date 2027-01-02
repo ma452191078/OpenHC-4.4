@@ -277,7 +277,7 @@ class ReconnectMetadataIssuesTest {
 
     @Test
     fun candidateOrderSerialSwitchingAndStaleSocketCallbacksAreIsolated() {
-        assertEquals(listOf(7, 8, 6, 9, 10, 11, 12, 5, 13, 14), WirelessReceiverSession.RECONNECT_CANDIDATE_CHANNELS.toList())
+        assertEquals(listOf(6, 7, 8, 9, 10, 11, 12, 5, 13, 14), WirelessReceiverSession.RECONNECT_CANDIDATE_CHANNELS.toList())
 
         val nearbyInstances = ArrayList<RecordingBtNearby>()
         val customLayers = object : WirelessLayers {
@@ -317,7 +317,7 @@ class ReconnectMetadataIssuesTest {
 
         val startOut = track(session.startReconnect(WirelessSynthetic.PHONE_BLUETOOTH, "Phone", 1_000L))
         val c1 = startOut.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
-        assertEquals(7, c1.rfcommChannel)
+        assertEquals(6, c1.rfcommChannel)
         assertFalse(c1.sdpFallback, "控制候选禁止内部 SDP 兜底")
 
         // 候选 1 连上：新建独立 nearby 实例 1。
@@ -326,13 +326,13 @@ class ReconnectMetadataIssuesTest {
         val layer1 = nearbyInstances[0]
         val layer1CallsBefore = layer1.calls.toList()
 
-        // 候选 1 3 秒握手超时 -> 先 RfcommClose(c1) 再 ConnectRfcomm(c2, ch=8)。
-        val switchOut = track(session.onTick(4_010L))
+        // 候选 1 握手超时（1.2 秒窗口） -> 先 RfcommClose(c1) 再 ConnectRfcomm(c2, ch=7)。
+        val switchOut = track(session.onTick(1_010L + WirelessReceiverSession.RECONNECT_CHANNEL_HANDSHAKE_MILLIS))
         val closeIdx = switchOut.indexOfFirst { it is WirelessAction.RfcommClose && it.id == c1.id }
         val connectC2Idx = switchOut.indexOfFirst { it is WirelessAction.ConnectRfcomm }
         assertTrue(closeIdx in 0 until connectC2Idx, "必须先关旧候选再发新候选连接：$switchOut")
         val c2 = switchOut.filterIsInstance<WirelessAction.ConnectRfcomm>().single()
-        assertEquals(8, c2.rfcommChannel)
+        assertEquals(7, c2.rfcommChannel)
         assertFalse(c2.sdpFallback)
         assertTrue(c2.id != c1.id, "每个候选分配独立连接 id")
         assertEquals(1, maxActiveControl, "任意时刻最多一个活跃主动控制 socket")
@@ -357,7 +357,7 @@ class ReconnectMetadataIssuesTest {
         val badOut = track(session.onData(c2Id, "bad".toByteArray(), 0, 3, 4_070L))
         val badDiag = badOut.map { (it as WirelessOutput.Common).output }.filterIsInstance<SessionEvent.Diagnostic>()
             .first { "InputDiscarded" in it.message }
-        assertTrue("通道 8" in badDiag.message, "InputDiscarded 诊断要带当前候选通道号：${badDiag.message}")
+        assertTrue("通道 7" in badDiag.message, "InputDiscarded 诊断要带当前候选通道号：${badDiag.message}")
 
         // 候选 2 数据正常进入 layer2，不进入 layer1。
         track(session.onData(c2Id, "good".toByteArray(), 0, 4, 4_080L))

@@ -184,6 +184,6 @@ internal class ReconnectTriggers(private val cooldownMillis: Long = DEFAULT_COOL
     private fun key(address: String) = address.trim().uppercase()
 
     companion object {
-        const val DEFAULT_COOLDOWN_MILLIS = 60_000L
+        const val DEFAULT_COOLDOWN_MILLIS = 15_000L
     }
 }

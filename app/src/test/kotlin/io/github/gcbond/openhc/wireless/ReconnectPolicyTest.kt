@@ -82,6 +82,15 @@ class ReconnectPolicyTest {
     }
 
     @Test
+    fun defaultCooldownExpiresAfter15SecondsSoLatePhoneReconnectCanDial() {
+        val t = ReconnectTriggers()
+        t.dialNow(t.onBluetoothConnected(phone, known, 0), 0)
+        // 14.9 秒内的重复 ACL 连上仍视为本次拨号余波挡掉；15 秒后（例如上次回连早已失败收尾）手机重新连上蓝牙照拨。
+        assertIs<Decision.Skip>(t.onBluetoothConnected(phone, known, 14_900))
+        assertEquals(Decision.Dial(phone), t.onBluetoothConnected(phone, known, 15_000))
+    }
+
+    @Test
     fun polledConnectDialsOnceButNeverResetsTheOnceOnlyLock() {
         val t = ReconnectTriggers(cooldownMillis = 1_000)
         // 轮询第一次发现连上：拨。

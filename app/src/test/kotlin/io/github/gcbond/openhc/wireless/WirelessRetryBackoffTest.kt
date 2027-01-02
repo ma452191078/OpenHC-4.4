@@ -37,3 +37,42 @@ class WirelessRetryBackoffTest {
         assertFalse(WirelessRetryBackoff.canRunRecovery(attemptActive = false, userStopped = false, wiredOnly = false, wiredActive = true), "有线在播时不得自动重连无线")
     }
 }
+
+class SilentRetryGateTest {
+    @org.junit.Test
+    fun foregroundQrPageStillAllowsSilentRetryButUserStopOrNotTrustedBlocksIt() {
+        assertTrue(
+            WirelessRetryBackoff.canScheduleSilentRetry(
+                userStopped = false, autoEnabled = true, lastPhone = "AA:BB:CC:DD:EE:FF", uiVisible = true, notTrustedFailure = false,
+            ),
+            "二维码页（界面在前台）自动回连失败也应允许继续静默重试",
+        )
+        assertFalse(
+            WirelessRetryBackoff.canScheduleSilentRetry(
+                userStopped = true, autoEnabled = true, lastPhone = "AA:BB:CC:DD:EE:FF", uiVisible = true, notTrustedFailure = false,
+            ),
+        )
+        assertFalse(
+            WirelessRetryBackoff.canScheduleSilentRetry(
+                userStopped = false, autoEnabled = true, lastPhone = "AA:BB:CC:DD:EE:FF", uiVisible = true, notTrustedFailure = true,
+            ),
+            "NotTrusted 未信任错误不做定时盲目重试",
+        )
+        assertFalse(
+            WirelessRetryBackoff.canScheduleSilentRetry(
+                userStopped = false, autoEnabled = false, lastPhone = "AA:BB:CC:DD:EE:FF", uiVisible = true, notTrustedFailure = false,
+            ),
+        )
+    }
+
+    @org.junit.Test
+    fun silentBackoffProgressesTo60sCapAndOnlyBluetoothOffHoldKeepsRetrying() {
+        var d = WirelessRetryBackoff.SILENT_RETRY_MIN_MS
+        val seen = mutableListOf<Long>()
+        repeat(6) { seen += d; d = WirelessRetryBackoff.nextSilentDelay(d) }
+        assertEquals(listOf(4_000L, 8_000L, 16_000L, 32_000L, 60_000L, 60_000L), seen)
+        assertTrue(WirelessRetryBackoff.isTransientHoldRetryable(AutoHold.BLUETOOTH_OFF))
+        assertFalse(WirelessRetryBackoff.isTransientHoldRetryable(AutoHold.PAUSED_BY_USER))
+        assertFalse(WirelessRetryBackoff.isTransientHoldRetryable(AutoHold.WIRED_ACTIVE))
+    }
+}

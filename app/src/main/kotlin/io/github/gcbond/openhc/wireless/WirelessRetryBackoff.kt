@@ -42,6 +42,26 @@ internal object WirelessRetryBackoff {
     }
 
     /** 下一次静默回连的间隔：当前间隔翻倍，封顶 [SILENT_RETRY_MAX_MS]。 */
+    /**
+     * 自动回连失败后能否继续排静默退避重试（即使界面在前台显示二维码页也可以排，二维码与定时重试并存）。
+     * 只在「用户没按停止、设置开着自动连接、有上次成功连接的手机、界面在前台、且不是未信任/无配对记录失败」时为 true。
+     */
+    fun canScheduleSilentRetry(
+        userStopped: Boolean,
+        autoEnabled: Boolean,
+        lastPhone: String?,
+        uiVisible: Boolean,
+        notTrustedFailure: Boolean,
+    ): Boolean =
+        !userStopped &&
+            autoEnabled &&
+            !lastPhone.isNullOrBlank() &&
+            uiVisible &&
+            !notTrustedFailure
+
+    /** 非 READY 的自持条件里，只有「手机/车机蓝牙临时关着」值得继续排退避重试（开了自动恢复）；用户停止/只用有线等永不再试。 */
+    fun isTransientHoldRetryable(hold: AutoHold): Boolean = hold == AutoHold.BLUETOOTH_OFF
+
     fun nextSilentDelay(currentDelayMs: Long): Long = (currentDelayMs * 2).coerceAtMost(SILENT_RETRY_MAX_MS)
 
     /**
